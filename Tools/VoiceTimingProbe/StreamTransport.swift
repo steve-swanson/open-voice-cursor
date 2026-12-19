@@ -1,4 +1,5 @@
 import Foundation
+import LiveBrain
 import Providers
 
 struct ProbeInbox: Sendable {
@@ -20,17 +21,23 @@ struct ProbeInbox: Sendable {
     func close() { out.finish() }
 }
 
-/// Feeds the real VoiceInput the protocol events of a synthetic service. Explicitly splits each fixture clause,
-/// even on the gapless condition, so the offline run cannot establish a server's segmentation accuracy.
+/// Feeds the real VoiceInput prescribed segmentation, either one final per clause or one final for the stream.
 final class ScriptedTranscription: TranscriptionSocket, @unchecked Sendable {
     private let inbox = ProbeInbox()
-    private let stimulus: ContinuousStimulus
+    private let finals: [(start: Int, end: Int, speech: String)]
     // The VoiceInput upload task calls send serially.
     private var bytes = 0
     private var next = 0
     private var speaking = false
 
-    init(_ stimulus: ContinuousStimulus) { self.stimulus = stimulus }
+    init(_ stimulus: ContinuousStimulus, combined: Bool = false) {
+        let clauses = BrowserStep.allCases.map(\.speech)
+        if combined {
+            finals = [(stimulus.starts[0], stimulus.ends[clauses.count - 1], clauses.joined(separator: " "))]
+        } else {
+            finals = zip(zip(stimulus.starts, stimulus.ends), clauses).map { ($0.0, $0.1, $1) }
+        }
+    }
 
     func send(_ text: String) async throws {
         guard let event = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else { return }
@@ -40,22 +47,22 @@ final class ScriptedTranscription: TranscriptionSocket, @unchecked Sendable {
         guard event["type"] as? String == "input_audio_buffer.append",
               let audio = event["audio"] as? String, let pcm = Data(base64Encoded: audio) else { return }
         bytes += pcm.count
-        let steps = BrowserStep.allCases
-        while next < steps.count {
-            let start = stimulus.starts[next], end = stimulus.ends[next], id = "clause-\(next + 1)"
+        while next < finals.count {
+            let (start, end, speech) = finals[next]
+            let id = "clause-\(next + 1)"
             // Model a short delay before VAD notices the next turn. This is a fixture parameter.
             let detected = start + min(Signal.bytesPerSecond * 180 / 1000, (end - start) / 3)
             if !speaking, bytes >= detected {
                 try inbox.push(["type": "input_audio_buffer.speech_started", "item_id": id])
                 try inbox.push(["type": "conversation.item.input_audio_transcription.delta", "item_id": id,
-                                "delta": String(steps[next].speech.prefix(while: { !$0.isWhitespace }))])
+                                "delta": String(speech.prefix(while: { !$0.isWhitespace }))])
                 speaking = true
             }
             guard speaking, bytes >= end else { return }
             try inbox.push(["type": "input_audio_buffer.speech_stopped", "item_id": id])
             try inbox.push(["type": "input_audio_buffer.committed", "item_id": id])
             try inbox.push(["type": "conversation.item.input_audio_transcription.completed", "item_id": id,
-                            "transcript": steps[next].speech])
+                            "transcript": speech])
             speaking = false
             next += 1
         }
@@ -67,8 +74,13 @@ final class ScriptedTranscription: TranscriptionSocket, @unchecked Sendable {
 }
 
 /// Same Responses connection boundary in both modes. Live mode permits exactly one response.create and
-/// never falls back to HTTPS. The fake answers only labels present in LiveBrain's assembled request.
+/// never falls back to HTTPS. The fake plans from current instructions and continues its own unsent commands.
 final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
+    private static let commandLimit: Int = {
+        let options = LiveOptions()
+        return min(options.maxCommandsPerTurn, options.profile.maxCommandsPerTurn)
+    }()
+
     private let socket: (any ResponsesChannel)?
     private let inbox = ProbeInbox()
     private let observer: StreamObserver
@@ -76,6 +88,8 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
     private var connections = 0
     private var number = 0
     private var closed = false
+    private var run: Int?
+    private var unsent: [String: [String]] = [:]
 
     convenience init(key: String?, observer: StreamObserver) throws {
         try self.init(socket: key.map { try ResponsesSocket(apiKey: $0) }, observer: observer)
@@ -96,6 +110,14 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
 
     func opened() async throws { try await socket?.opened() }
 
+    func beginRun(_ id: Int) {
+        lock.withLock {
+            guard run != id else { return }
+            run = id
+            unsent.removeAll()
+        }
+    }
+
     func send(_ text: String) async throws {
         guard let request = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
               request["type"] as? String == "response.create",
@@ -104,7 +126,7 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
         }
         let input = request["input"] as? [[String: Any]] ?? []
         let labels = Self.currentLabels(in: input)
-        let response = try lock.withLock {
+        let (response, commands) = try lock.withLock {
             if socket != nil, number == 1 {
                 observer.plannerCapped()
                 throw ProviderError.cancelled
@@ -112,7 +134,10 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
             guard !closed, number < 24 else { throw ProviderError.cancelled }
             number += 1
             observer.request(labels)
-            return "probe-\(number)"
+            let response = "probe-\(number)"
+            let commands = socket == nil ? scriptedCommands(labels, input: input, response: response,
+                                                             parent: request["previous_response_id"] as? String) : []
+            return (response, commands)
         }
         if let socket {
             do { try await socket.send(text) } catch {
@@ -123,17 +148,46 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
             return
         }
 
-        let commands = labels.flatMap(\.commands)
         try inbox.push(["type": "response.output_text.delta", "stream_id": lane, "item_id": response,
-                        "content_index": 0, "delta": (commands + ["done", ""]).joined(separator: "\n")])
+                        "content_index": 0, "delta": (commands + [""]).joined(separator: "\n")])
         try inbox.push(["type": "response.completed", "stream_id": lane, "response": ["id": response]])
         observer.sent()
+    }
+
+    // Called under the planner lock so a run change cannot race with consuming a remainder.
+    private func scriptedCommands(_ labels: [BrowserStep], input: [[String: Any]], response: String,
+                                  parent: String?) -> [String] {
+        let previous = parent.flatMap { unsent.removeValue(forKey: $0) }
+        let tail = Self.historyBeforeScreen(input).last
+        var commands = labels.flatMap(\.commands)
+        let limit = Self.commandLimit
+        if let previous, tail?["role"] as? String == "user", let results = tail?["content"] as? String,
+           Self.acknowledgesBatch(results, count: limit) {
+            commands = previous
+        }
+        if commands.count >= limit {
+            if commands.count > limit { unsent[response] = Array(commands.dropFirst(limit)) }
+            return Array(commands.prefix(limit))
+        }
+        return commands + ["done"]
+    }
+
+    private static func historyBeforeScreen(_ input: [[String: Any]]) -> ArraySlice<[String: Any]> {
+        input.last?["content"] is [[String: Any]] ? input.dropLast() : input[...]
+    }
+
+    // LiveBrain only chains within a run. Require the results for the entire preceding batch before
+    // continuing it. A new instruction, verification turn or refused input invalidates the remainder.
+    private static func acknowledgesBatch(_ text: String, count: Int) -> Bool {
+        guard text.hasPrefix("Results:\n") else { return false }
+        let lines = text.split(separator: "\n").dropFirst()
+        return lines.count == count && lines.allSatisfy { $0.first == "#" && $0.hasSuffix(": sent") }
     }
 
     /// Current instructions are the trailing run of instruction messages before the current screen.
     /// Earlier history and verification prompts cannot supply commands. Preserve per-message order and repeats.
     static func currentLabels(in input: [[String: Any]]) -> [BrowserStep] {
-        let history = input.last?["content"] is [[String: Any]] ? input.dropLast() : input[...]
+        let history = historyBeforeScreen(input)
         let latest = history.reversed().prefix { message in
             guard message["role"] as? String == "user", let body = message["content"] as? String else { return false }
             return body.hasPrefix("Instruction: ") || body.hasPrefix("New words from the user: ")
@@ -154,6 +208,7 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
         let first = lock.withLock {
             guard !closed else { return false }
             closed = true
+            unsent.removeAll()
             return true
         }
         if first { socket?.close(); inbox.close() }

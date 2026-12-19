@@ -62,6 +62,7 @@ struct StreamEvidence: Sendable {
     var requests: [Receipt] = []
     var sends = 0
     var capBlocks = 0
+    var plannerStoppedAfterPost = false
     var posts: [Receipt] = []
     var reasons: [String: Int] = [:]
     var voiceClosed = false
@@ -120,7 +121,7 @@ struct StreamEvidence: Sendable {
         return """
         trial=\(trial) audio_ok=\(audioOK(playback, audio)) voice_ready=\(ready) voice_closed=\(voiceClosed) starts_ms=\(markers(stimulus.starts)) ends_ms=\(markers(stimulus.ends)) \
         first_word_delta_ms=\(relative(firstWord)) classifier_calls=\(classifierCalls) boundaries=\(list(boundaryLines)) \
-        deliveries=\(events(deliveries)) incremental=\(list(sequences)) requests=\(events(requests)) sends=\(sends) paid_planner_budget=\(actualPlanner ? "1" : "-") cap_blocks=\(capBlocks) posts=\(events(posts)) \
+        deliveries=\(events(deliveries)) incremental=\(list(sequences)) requests=\(events(requests)) sends=\(sends) paid_planner_budget=\(actualPlanner ? "1" : "-") cap_blocks=\(capBlocks) planner_stopped_after_post=\(plannerStoppedAfterPost) posts=\(events(posts)) \
         first_request_ms=\(relative(requests.first?.at)) first_post_ms=\(relative(posts.first?.at)) first_post=\(first) input_ended_ms=\(relative(inputEnded)) \
         first_post_during_later_clause=\(posts.first.map(duringLaterClause) ?? false) posts_before_speech_end=\(before.count) steps_before_speech_end=\(Set(before.flatMap(\.labels)).count) \
         steps_during_later_clauses=\(Set(posts.filter(duringLaterClause).flatMap(\.labels)).count) steps_while_open=\(Set(whileOpen.flatMap(\.labels)).count) five_while_open=\(fiveWhileOpen) \
@@ -238,6 +239,16 @@ final class StreamObserver: @unchecked Sendable {
     }
     func sent() { update { $0.sends += 1 } }
     func plannerCapped() { update { $0.capBlocks += 1 } }
+    func plannerStoppedAfterPost() { update { $0.plannerStoppedAfterPost = true } }
+
+    func brain(_ event: LabEvent) {
+        guard let reason = event.reason, event.kind == .failed || event.kind == .rejected else { return }
+        update { state in
+            if state.plannerStoppedAfterPost, event.kind == .failed, reason == .modelFailed,
+               event.note == ProviderError.streamEnded.hint { return }
+            state.reasons["brain_" + reason.rawValue, default: 0] += 1
+        }
+    }
 
     func post(_ action: InputAction, limit: Int?) throws {
         try lock.withLock {

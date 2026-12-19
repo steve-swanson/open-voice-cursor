@@ -64,7 +64,10 @@ private final class ProbeSink: InputSink, Sendable {
 
     func perform(_ action: InputAction) throws {
         try observer.post(action, limit: stopPlanner == nil ? nil : 1)
-        stopPlanner?()
+        if let stopPlanner {
+            observer.plannerStoppedAfterPost()
+            stopPlanner()
+        }
     }
 }
 
@@ -101,7 +104,7 @@ struct ContinuousTrial {
 
     @MainActor
     static func run(_ stimulus: ContinuousStimulus, frame: ProbeFrame, mode: StreamMode = .baseline,
-                    voiceKey: String?, actualPlanner: Bool) async throws -> Self {
+                    voiceKey: String?, actualPlanner: Bool, combinedBaselineFinal: Bool = false) async throws -> Self {
         precondition(!actualPlanner || voiceKey != nil)
         let playback = stimulus.playback()
         let observer = StreamObserver()
@@ -116,10 +119,8 @@ struct ContinuousTrial {
         }
         let brain = LiveBrain(options: options, key: "", frames: frame, desktop: ProbeDesktop(),
                               sink: ProbeSink(observer: observer, stopPlanner: halt), log: nil, onEvent: { event in
-            if mode == .baseline, actualPlanner, !observer.evidence.posts.isEmpty { return }
-            if let reason = event.reason, event.kind == .failed || event.kind == .rejected {
-                observer.reason("brain_" + reason.rawValue)
-            }
+            if !actualPlanner, event.kind == .request { planner.beginRun(event.run) }
+            observer.brain(event)
         }, reader: { _, _, _, _ in
             if observer.evidence.posts.isEmpty { observer.reason("planner_ws_unavailable") }
             throw ProviderError.streamEnded
@@ -133,7 +134,7 @@ struct ContinuousTrial {
             socket = try OpenAITranscriptionSocket(apiKey: voiceKey, endpoint: mode == .baseline
                 ? OpenAITranscriptionSocket.endpoint : LiveHandsFreeInput.endpoint)
         } else if mode == .baseline {
-            socket = ScriptedTranscription(stimulus)
+            socket = ScriptedTranscription(stimulus, combined: combinedBaselineFinal)
         } else {
             socket = ScriptedLive(stimulus)
         }

@@ -1,4 +1,5 @@
 import Foundation
+import SkySteerCore
 import Providers
 import XCTest
 @testable import VoiceTimingProbe
@@ -55,6 +56,75 @@ final class ContinuousTimingTests: XCTestCase {
         XCTAssertEqual(ProbePlanner.currentLabels(in: [context, screen]), [])
     }
 
+    func testPlannerContinuesUnsentRepeatAndConsumesTheRemainderOnce() async throws {
+        let planner = try ProbePlanner(key: nil, observer: StreamObserver())
+        defer { planner.close() }
+        planner.beginRun(1)
+        let steps = BrowserStep.allCases + [.newTab]
+        let combined = "Instruction: " + steps.map(\.speech).joined(separator: " ") + " extra fixture words"
+        let commands = steps.flatMap(\.commands)
+        let first = try await reply(planner, message: combined)
+        XCTAssertEqual(first.lines, Array(commands.prefix(6)))
+
+        let continuation = try await reply(planner, message: sentResults, previous: first.id)
+        XCTAssertEqual(continuation.lines, Array(commands.dropFirst(6)) + ["done"])
+        let replay = try await reply(planner, message: sentResults, previous: first.id)
+        XCTAssertEqual(replay.lines, ["done"])
+    }
+
+    func testPlannerDropsRemainderAfterRefusalOrSupersedingRun() async throws {
+        let planner = try ProbePlanner(key: nil, observer: StreamObserver())
+        defer { planner.close() }
+        planner.beginRun(1)
+        let combined = "Instruction: " + BrowserStep.allCases.map(\.speech).joined(separator: " ")
+        let first = try await reply(planner, message: combined)
+        let refusedResults = sentResults.replacingOccurrences(of: "#6 key: sent", with: "#6 key: not done")
+        let refused = try await reply(planner, message: refusedResults, previous: first.id)
+        XCTAssertEqual(refused.lines, ["done"])
+        let retry = try await reply(planner, message: sentResults, previous: first.id)
+        XCTAssertEqual(retry.lines, ["done"])
+
+        let unsent = try await reply(planner, message: combined)
+        planner.beginRun(2)
+        let replacement = try await reply(planner, message: "Instruction: " + BrowserStep.zoom.speech)
+        XCTAssertEqual(replacement.lines, BrowserStep.zoom.commands + ["done"])
+        let stale = try await reply(planner, message: sentResults, previous: unsent.id)
+        XCTAssertEqual(stale.lines, ["done"])
+    }
+
+    func testIntentionalPlannerCutoffKeepsGenuineFailuresAndRefusalsVisible() {
+        let observer = StreamObserver()
+        let ended = LabEvent(.failed, run: 1, reason: .modelFailed, note: ProviderError.streamEnded.hint)
+        observer.brain(ended)
+        observer.plannerStoppedAfterPost()
+        observer.brain(ended)
+        observer.brain(LabEvent(.failed, run: 1, reason: .modelFailed, note: ProviderError.timeout.hint))
+        observer.brain(LabEvent(.rejected, run: 1, reason: .secureField))
+
+        XCTAssertTrue(observer.evidence.plannerStoppedAfterPost)
+        XCTAssertEqual(observer.evidence.reasons, ["brain_modelFailed": 2, "brain_secureField": 1])
+    }
+
+    private var sentResults: String {
+        "Results:\n" + (1...6).map { "#\($0) key: sent" }.joined(separator: "\n")
+    }
+
+    private func reply(_ planner: ProbePlanner, message: String, previous: String? = nil) async throws
+        -> (id: String, lines: [String]) {
+        var wire: [String: Any] = [
+            "type": "response.create", "stream_id": "fixture",
+            "input": [["role": "user", "content": message], ["role": "user", "content": [["type": "input_image"]]]],
+        ]
+        wire["previous_response_id"] = previous
+        try await planner.send(String(decoding: JSONSerialization.data(withJSONObject: wire), as: UTF8.self))
+        let delta = try await planner.receive()
+        let event = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(delta.utf8)) as? [String: Any])
+        _ = try await planner.receive()
+        let id = try XCTUnwrap(event["item_id"] as? String)
+        let text = try XCTUnwrap(event["delta"] as? String)
+        return (id, text.split(separator: "\n").map(String.init))
+    }
+
     func testPlannerChannelAdmitsOnlyOneRemoteSend() async throws {
         let observer = StreamObserver()
         let channel = CountingChannel()
@@ -97,6 +167,32 @@ final class ContinuousTimingTests: XCTestCase {
         XCTAssertFalse(score.exact)
     }
 
+    func testScoringKeepsRepeatedAndUnmatchedInertPosts() throws {
+        let observer = StreamObserver()
+        try observer.post(.key(BrowserStep.newTab.completionKey), limit: nil)
+        try observer.post(.key(BrowserStep.newTab.completionKey), limit: nil)
+        try observer.post(.key(try XCTUnwrap(KeyChord("cmd+p"))), limit: nil)
+        let score = StreamEvidence.Score(observer.evidence.posts, stimulus: fixture(gap: 0), timing: nil)
+        XCTAssertEqual(score.repeated, 1)
+        XCTAssertEqual(score.extra, 1)
+        XCTAssertFalse(score.exact)
+    }
+
+    @MainActor
+    func testSingleBaselineFinalPostsAllFiveAcrossPlannerTurns() async throws {
+        let stimulus = fixture(gap: 0)
+        let trial = try await ContinuousTrial.run(stimulus, frame: ProbeFrame(), voiceKey: nil,
+                                                  actualPlanner: false, combinedBaselineFinal: true)
+        let report = trial.evidence.line(trial: 1, stimulus: stimulus, playback: trial.playback, audio: trial.audio)
+        XCTAssertEqual(trial.evidence.deliveries.map(\.labels), [BrowserStep.allCases], report)
+        XCTAssertEqual(trial.evidence.deliveries.map(\.accepted), [true], report)
+        XCTAssertEqual(trial.evidence.posts.flatMap(\.labels), BrowserStep.allCases, report)
+        XCTAssertGreaterThanOrEqual(trial.evidence.sends, 2, report)
+        let final = try XCTUnwrap(trial.evidence.deliveries.first)
+        let first = try XCTUnwrap(trial.evidence.posts.first)
+        XCTAssertLessThanOrEqual(final.at, first.at)
+    }
+
     @MainActor
     func testBothIncrementalModesDeliverAndPostAllStepsWhileOpen() async throws {
         let stimulus = fixture(gap: 0)
@@ -104,30 +200,24 @@ final class ContinuousTimingTests: XCTestCase {
         for mode in [StreamMode.live, .decisions] {
             let trial = try await ContinuousTrial.run(stimulus, frame: frame, mode: mode, voiceKey: nil, actualPlanner: false)
             let report = trial.evidence.line(trial: 1, stimulus: stimulus, playback: trial.playback, audio: trial.audio)
-            XCTAssertTrue(trial.offlinePassed, "\(mode): \(report)")
-            XCTAssertTrue(report.contains("five_while_open=true"), report)
-            XCTAssertTrue(trial.evidence.deliveries.allSatisfy { $0.kind == "append" })
+            XCTAssertEqual(trial.evidence.deliveries.map(\.labels), BrowserStep.allCases.map { [$0] }, report)
+            XCTAssertEqual(trial.evidence.posts.flatMap(\.labels), BrowserStep.allCases, report)
+            XCTAssertTrue(trial.evidence.deliveries.allSatisfy { $0.kind == "append" && $0.accepted }, report)
+            XCTAssertEqual(trial.evidence.incremental.count, BrowserStep.allCases.count, report)
+            XCTAssertTrue(trial.evidence.incremental.values.allSatisfy { $0.handoff != nil }, report)
             XCTAssertEqual(trial.evidence.boundaries.compactMap { $0.result?.0.rawValue }.filter { $0 == "append" }.count, 5)
         }
     }
 
     @MainActor
-    func testScriptedVoiceDrivesFiveStepsThroughLiveBrainBeforeAndAfterSpeechEnds() async throws {
-        let fixture = fixture(gap: 0)
-        let trial = try await ContinuousTrial.run(fixture, frame: ProbeFrame(), voiceKey: nil, actualPlanner: false)
-        XCTAssertTrue(trial.offlinePassed, trial.evidence.line(trial: 1, stimulus: fixture, playback: trial.playback, audio: trial.audio))
-
-        let timing = try XCTUnwrap(trial.playback.timing)
-        let request = try XCTUnwrap(trial.evidence.requests.first)
-        let post = try XCTUnwrap(trial.evidence.posts.first)
-        let final = try XCTUnwrap(trial.evidence.deliveries.first)
-        let speechEnd = timing.origin + PairedAudio.duration(bytes: fixture.ends.last!)
-        XCTAssertGreaterThanOrEqual(final.at, timing.firstEnd)
-        XCTAssertGreaterThanOrEqual(request.at, final.at)
-        XCTAssertGreaterThanOrEqual(post.at, request.at)
-        XCTAssertLessThan(post.at, speechEnd)
-        XCTAssertGreaterThanOrEqual(try XCTUnwrap(trial.evidence.posts.last?.at), speechEnd)
-        XCTAssertEqual(trial.evidence.completed, Set(BrowserStep.allCases))
+    func testScriptedVoiceDeliversEachBaselineFinalThroughLiveBrain() async throws {
+        let stimulus = fixture(gap: 0)
+        let trial = try await ContinuousTrial.run(stimulus, frame: ProbeFrame(), voiceKey: nil, actualPlanner: false)
+        let report = trial.evidence.line(trial: 1, stimulus: stimulus, playback: trial.playback, audio: trial.audio)
+        XCTAssertEqual(trial.evidence.deliveries.map(\.labels), BrowserStep.allCases.map { [$0] }, report)
+        XCTAssertTrue(trial.evidence.deliveries.allSatisfy(\.accepted), report)
+        XCTAssertEqual(trial.evidence.posts.flatMap(\.labels), BrowserStep.allCases, report)
+        XCTAssertEqual(trial.audio.bytes, trial.playback.expectedBytes, report)
     }
 }
 
