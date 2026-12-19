@@ -42,6 +42,7 @@ extension [Permission: Bool] {
     var environment: [String: String]
     var grants: [Permission: Bool]
     var talkKey = TalkKey.standard
+    var savedHandsFreeSpeechMode: String?
     var recordsSessions = false
     var savedProvider: String?
     var savedModel: String?

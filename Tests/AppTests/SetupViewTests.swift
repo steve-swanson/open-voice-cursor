@@ -7,15 +7,18 @@ import XCTest
 @MainActor final class SetupViewTests: XCTestCase {
     /// Returns the height, which the window follows.
     @discardableResult
-    private func draw(_ model: AppModel, _ name: String) throws -> CGFloat {
-        let view = ConnectView(model: model, start: {})
+    private func draw(_ model: AppModel, _ name: String,
+                      expanded: Bool = false, speechExpanded: Bool = false) throws -> CGFloat {
+        let view = ConnectView(model: model, start: {},
+                               unfolded: expanded ? [.access: true, .openAI: true] : [:],
+                               choosingTalkKey: expanded, choosingHandsFreeSpeech: expanded || speechExpanded)
         var height: CGFloat = 0
         for dark in [false, true] {
             let size = try render(view, dark: dark, name: "setup-\(name)-\(dark ? "dark" : "light")")
             XCTAssertEqual(size.width, 460)
+            XCTAssertLessThan(size.height, 700, "\(name) fits a small laptop screen without scrolling")
             height = size.height
         }
-        XCTAssertLessThan(height, 700, "\(name) fits a small laptop screen without scrolling")
         return height
     }
 
@@ -77,9 +80,23 @@ import XCTest
         let model = AppModel(backend: FakeBackend())
         model.talkKey = .rightOption
         for dark in [false, true] {
-            try render(PreferencesCard(model: model, choosing: true).frame(width: 420).padding(), dark: dark,
+            try render(PreferencesCard(model: model, choosing: .constant(true), choosingHandsFreeSpeech: .constant(false))
+                .frame(width: 420).padding(), dark: dark,
                        name: "talk-key-choice-\(dark ? "dark" : "light")")
         }
+    }
+
+    func testDrawsHandsFreeSpeechModesWithExpandedSettings() async throws {
+        let backend = FakeBackend(grants: .executeAndTalk)
+        let model = await connectedModel(backend)
+        await model.refreshPermissions()
+        for mode in HandsFreeSpeechMode.allCases {
+            model.setHandsFreeSpeechMode(mode)
+            try draw(model, "speech-\(mode.rawValue)", speechExpanded: true)
+        }
+        try draw(model, "speech-all-expanded", expanded: true)
+        await model.startExecute()
+        try draw(model, "speech-running", speechExpanded: true)
     }
 
     /// Return checks the model once Mac access is allowed and the key step is open, and never starts a session.

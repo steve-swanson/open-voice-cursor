@@ -91,11 +91,27 @@ struct LiveCallbacks {
     }
 }
 
+/// A saved OpenAI speech preference, independent of the planning model and talk key.
+enum HandsFreeSpeechMode: String, CaseIterable {
+    case transcribe = "gpt-transcribe"
+    case live = "gpt-live-1.2"
+    case liveWithDecisions = "gpt-live-1.2-with-decisions"
+
+    var title: String {
+        switch self {
+        case .transcribe: return "GPT-Transcribe (Standard)"
+        case .live: return "GPT-Live 1.2 without Decisions"
+        case .liveWithDecisions: return "GPT-Live 1.2 with Decisions"
+        }
+    }
+}
+
 /// Everything the app touches outside its own windows. Tests swap in a fake.
 @MainActor protocol Backend: AnyObject {
     var environment: [String: String] { get }
     /// Kept between launches.
     var talkKey: TalkKey { get set }
+    var savedHandsFreeSpeechMode: String? { get set }
     /// Whether sessions are recorded for review. Kept between launches, off until the user turns it on.
     var recordsSessions: Bool { get set }
     /// The provider, model, effort, and local settings last chosen in setup. Kept between launches; keys never go here.
@@ -142,6 +158,11 @@ enum WarmUp {
     var talkKey: TalkKey {
         get { UserDefaults.standard.string(forKey: "talkKey").flatMap(TalkKey.init) ?? .standard }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "talkKey") }
+    }
+
+    var savedHandsFreeSpeechMode: String? {
+        get { UserDefaults.standard.string(forKey: "handsFreeSpeechMode") }
+        set { UserDefaults.standard.set(newValue, forKey: "handsFreeSpeechMode") }
     }
 
     var recordsSessions: Bool {

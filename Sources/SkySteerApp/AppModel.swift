@@ -41,6 +41,7 @@ import SkySteerCore
     /// Changing it needs no new session: the input monitor reads the setting.
     @Published var talkKey: TalkKey { didSet { (backend.talkKey, talkKeySetting.key) = (talkKey, talkKey) } }
     private let talkKeySetting: TalkKeySetting
+    @Published private var preferredHandsFreeSpeechMode: HandsFreeSpeechMode
 
     private(set) var generation = 0
     /// The latest request to start a session. One still waiting for a permission is dropped when this moves on.
@@ -69,6 +70,7 @@ import SkySteerCore
                               localPort: backend.savedLocalPort, localModel: backend.savedLocalModel)
         talkKey = backend.talkKey
         talkKeySetting = TalkKeySetting(backend.talkKey)
+        preferredHandsFreeSpeechMode = backend.savedHandsFreeSpeechMode.flatMap(HandsFreeSpeechMode.init(rawValue:)) ?? .transcribe
         isRecording = backend.recordsSessions
         recording.isOn = isRecording
     }
@@ -82,6 +84,19 @@ import SkySteerCore
 
     var environment: [String: String] { backend.environment }
     var supportsVoice: Bool { draft.supportsVoice }
+    /// The OpenAI preference is retained while Local is selected, where voice stays off.
+    var handsFreeSpeechMode: HandsFreeSpeechMode? {
+        draft.provider == .openAI ? preferredHandsFreeSpeechMode : nil
+    }
+
+    var canChangeHandsFreeSpeechMode: Bool { draft.provider == .openAI && mode == .idle }
+
+    func setHandsFreeSpeechMode(_ choice: HandsFreeSpeechMode) {
+        guard canChangeHandsFreeSpeechMode, choice != preferredHandsFreeSpeechMode else { return }
+        preferredHandsFreeSpeechMode = choice
+        backend.savedHandsFreeSpeechMode = choice.rawValue
+    }
+
     var hasLive: Bool { live != nil }
     var canTakeTask: Bool { hasLive }
     /// A session that still works is ended first, so its start is never pressed twice by accident.

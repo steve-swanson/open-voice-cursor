@@ -6,12 +6,14 @@ import SwiftUI
 /// First screen and Settings in one, read from top to bottom: allow, connect, choose, start. A finished step
 /// folds to one line. Nothing is requested until the user chooses it.
 struct ConnectView: View {
-    private enum Step { case access, openAI }
+    enum Step { case access, openAI }
 
     @ObservedObject var model: AppModel
     let start: () -> Void
     /// What the user has opened or folded by hand, until the step itself moves on.
-    @State private var unfolded: [Step: Bool] = [:]
+    @State var unfolded: [Step: Bool] = [:]
+    @State var choosingTalkKey = false
+    @State var choosingHandsFreeSpeech = false
     /// Other was chosen, so the model field shows even while it still holds an offered model.
     @State private var typingModel = false
     @FocusState private var keyFocused: Bool
@@ -24,12 +26,14 @@ struct ConnectView: View {
                 VStack(spacing: Theme.large) {
                     accessCard
                     openAICard
-                    PreferencesCard(model: model)
+                    PreferencesCard(model: model, choosing: $choosingTalkKey,
+                                    choosingHandsFreeSpeech: $choosingHandsFreeSpeech)
                 }
                 .padding(.horizontal, Theme.edge)
                 .padding(.bottom, Theme.wide)
             }
             .scrollBounceBehavior(.basedOnSize)
+            .frame(maxHeight: 500)
             .fixedSize(horizontal: false, vertical: true)
             footer
         }
@@ -178,7 +182,8 @@ struct ConnectView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(maxWidth: CGFloat(model.draft.efforts.count) * 64, alignment: .leading)
+            .controlSize(.small)
+            .frame(maxWidth: CGFloat(model.draft.efforts.count) * 54, alignment: .leading)
             .disabled(!model.canChangeEffort)
             .help("Reasoning effort for tasks. Higher is slower and more careful. Changing it ends a session.")
             Spacer(minLength: 0)
@@ -293,11 +298,12 @@ struct ConnectView: View {
 
 }
 
-/// The talk key, always in view.
+/// Voice preferences. The talk key stays in view for all providers.
 struct PreferencesCard: View {
     @ObservedObject var model: AppModel
     @StateObject private var keys = HeldKeys()
-    @State var choosing = false
+    @Binding var choosing: Bool
+    @Binding var choosingHandsFreeSpeech: Bool
 
     var body: some View {
         Card {
@@ -314,8 +320,53 @@ struct PreferencesCard: View {
                 .accessibilityHint("Opens the choice of keys.")
             }
             if choosing { choices }
+            if let speechMode = model.handsFreeSpeechMode {
+                Divider().overlay(Theme.border)
+                DisclosureGroup(isExpanded: $choosingHandsFreeSpeech) {
+                    handsFreePicker
+                        .padding(.top, Theme.medium)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Hands-Free Speech").font(Theme.heading)
+                        Text(speechMode.title).font(Theme.caption).foregroundStyle(Theme.textSecondary)
+                        if speechMode != .transcribe {
+                            Text("Choice saved. This build still uses GPT-Transcribe.")
+                                .font(Theme.caption).foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
         }
         .onChange(of: keys.down) { _, key in if choosing, let key { choose(key) } }
+    }
+
+    private var handsFreePicker: some View {
+        VStack(alignment: .leading, spacing: Theme.small) {
+            Text("GPT-Live can take real actions on each complete instruction while you’re still speaking. Mistakes can’t be undone automatically.")
+                .font(Theme.caption.weight(.semibold))
+            Text("Hands-free streams continuous audio to OpenAI. GPT-Live, the instruction boundary model, and optional Decisions add cost.")
+                .font(Theme.caption).foregroundStyle(Theme.textSecondary)
+            Text("Decisions helps choose when to evaluate the live transcript. This setting only applies to hands-free voice.")
+                .font(Theme.caption).foregroundStyle(Theme.textSecondary)
+            Picker("Hands-Free Speech", selection: Binding(
+                get: { model.handsFreeSpeechMode ?? .transcribe },
+                set: { model.setHandsFreeSpeechMode($0) }
+            )) {
+                ForEach(HandsFreeSpeechMode.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .fixedSize()
+            .disabled(!model.canChangeHandsFreeSpeechMode)
+            .accessibilityLabel("Hands-Free Speech")
+            .accessibilityHint("Chooses the OpenAI speech mode for hands-free voice only.")
+            if !model.canChangeHandsFreeSpeechMode {
+                Text("End the session to change hands-free speech.")
+                    .font(Theme.caption).foregroundStyle(Theme.textSecondary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var choices: some View {
