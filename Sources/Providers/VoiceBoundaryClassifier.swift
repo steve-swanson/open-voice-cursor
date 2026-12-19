@@ -181,8 +181,9 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
 
     The unit is ONE action. Split a chain of independent verbs into individual steps even if they serve the same goal,
     even if a later one uses the outcome of a previous one, even without a pause or punctuation, and even if the next
-    step is unfinished. Once a clear first step is present and the second has begun, do not wait for the rest. Never
-    submit two separate actions together. Keep the whole argument of a single action intact, including quoted dictation
+    step is unfinished. Once a clear first step is present and the second has begun, do not wait for its missing
+    object or destination. A trailing connector can follow a complete action when its target and scope are already
+    clear. Never submit two separate actions together. Keep the whole argument of a single action intact, including quoted dictation
     or a destination. A conjunction can be part of a multi-word UI name, even across a pause. Keep the entire name.
     Split only if the following words clearly begin an independent action.
     A correction, exception, modifier, or condition affecting the earlier action is part of that
@@ -193,6 +194,7 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     pending: "Launch a text editor and start a document" -> append "Launch a text editor"
     pending: " and select all the text then copy it and switch to the" -> append " and select all the text"
     pending: "Change the window size and then open the" -> append "Change the window size"
+    pending: "Create a folder then navigate to" -> append "Create a folder"
     pending: "Choose the preset called Sort and Filter" with a pause before " Sort" -> append "Choose the preset called Sort and Filter"
     pending: "Open Privacy and Security and then search for" -> append "Open Privacy and Security"
     pending: "Move the window to the" -> wait ""
