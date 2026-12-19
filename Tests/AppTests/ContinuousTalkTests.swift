@@ -73,6 +73,7 @@ import XCTest
         trial.deliverBridge()
         trial.app.continueTask()
         await until { old.socket.closed }
+        XCTAssertEqual(old.audio.starts, 0)
         XCTAssertFalse(trial.app.canContinue)
         XCTAssertEqual(trial.planner.calls, 0)
         try await trial.startTalk()
@@ -274,10 +275,11 @@ import XCTest
             bridge = LiveBridge(gate: brain.gate) { queue.add($0) }
             run = LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil,
                                onContinuousLevel: { [weak backend] in backend?.callbacks.last?.onAudioLevel($0) },
-                               makeContinuousVoice: { [weak self] _, decisions, observe in
+                               makeContinuousVoice: { [weak self] _, decisions, canCapture, observe in
                 let connection = Connection()
                 self?.connections.append(connection)
-                return ContinuousVoiceInput(audio: connection.audio, socket: connection.socket, classifier: connection.boundary,
+                let audio = GatedContinuousAudio(audio: connection.audio, canCapture: canCapture)
+                return ContinuousVoiceInput(audio: audio, socket: connection.socket, classifier: connection.boundary,
                                             decisions: decisions, timing: .init(minimumInterval: .milliseconds(10),
                                                 fallbackDelay: .milliseconds(15), shutdownTimeout: .milliseconds(100),
                                                 pendingSpeechTimeout: pendingTimeout)) { event in

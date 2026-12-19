@@ -102,6 +102,29 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
     }
 }
 
+/// Handshake completion and capture startup run outside MainActor. A revoked stream must not open a microphone there.
+final class GatedContinuousAudio: AudioSource {
+    private let audio: any AudioSource
+    private let canCapture: @Sendable () -> Bool
+
+    init(audio: any AudioSource, canCapture: @escaping @Sendable () -> Bool) {
+        self.audio = audio
+        self.canCapture = canCapture
+    }
+
+    func start() throws -> AsyncStream<Data> {
+        guard canCapture() else { throw CancellationError() }
+        let frames = try audio.start()
+        guard canCapture() else {
+            audio.stop()
+            throw CancellationError()
+        }
+        return frames
+    }
+
+    func stop() { audio.stop() }
+}
+
 /// A live session: local screen capture, the live brain, the takeover monitor and real input.
 @MainActor final class LiveBrainRun: LiveRun {
     private let brain: LiveBrain
@@ -136,7 +159,7 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
 
     typealias MakeVoice = @MainActor (any SpeechTarget, String, @escaping @Sendable (VoiceStatus) -> Void) -> VoiceInput
     typealias MakeContinuousVoice = @MainActor (
-        String, Bool, @escaping @MainActor (ContinuousVoiceInput.Event) -> Void
+        String, Bool, @escaping @Sendable () -> Bool, @escaping @MainActor (ContinuousVoiceInput.Event) -> Void
     ) throws -> ContinuousVoiceInput
 
     static func make(config: ProviderConfig, recording: RecordingSwitch = RecordingSwitch(),
@@ -229,7 +252,10 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
     init(brain: LiveBrain, bridge: LiveBridge, screen: LiveScreen, takeover: Takeover?, supportsVoice: Bool = true,
          mayUseMicrophone: @escaping @Sendable () -> Bool = { true },
          onContinuousLevel: @escaping @MainActor (Double) -> Void = { _ in },
-         makeContinuousVoice: @escaping MakeContinuousVoice = { try ContinuousVoiceInput(apiKey: $0, decisions: $1, observe: $2) },
+         makeContinuousVoice: @escaping MakeContinuousVoice = { key, decisions, canCapture, observe in
+             try ContinuousVoiceInput(apiKey: key, decisions: decisions,
+                                      audio: GatedContinuousAudio(audio: Microphone(), canCapture: canCapture), observe: observe)
+         },
          makeVoice: @escaping MakeVoice = { VoiceInput(target: $0, apiKey: $1, onStatus: $2) }) {
         (self.brain, self.bridge, self.screen, self.takeover, self.supportsVoice) = (brain, bridge, screen, takeover, supportsVoice)
         self.makeVoice = makeVoice
@@ -357,7 +383,10 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
                 return endContinuousVoice(notice: "Microphone access is off. You can still type a task.")
             }
             do {
-                let input = try makeContinuousVoice(apiKey, decisions) { [weak self] event in
+                let gate = brain.gate, mayUseMicrophone = mayUseMicrophone
+                let input = try makeContinuousVoice(apiKey, decisions, {
+                    gate.isCurrent(session) && mayUseMicrophone()
+                }) { [weak self] event in
                     self?.receiveContinuous(event, request: request)
                 }
                 continuousTalk?.input = input
