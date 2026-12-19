@@ -10,6 +10,16 @@ package struct VoiceBoundaryInput: Codable, Sendable {
     package let recentContext: String
     /// The entire pending transcript, with original spacing and punctuation.
     package let pending: String
+    /// UTF-8 offsets in pending where transcript delivery was quiet. A hint only.
+    package let pauseOffsets: [Int]
+    package let quietRecheck: Bool
+
+    package init(recentContext: String, pending: String, pauseOffsets: [Int] = [], quietRecheck: Bool = false) {
+        self.recentContext = recentContext
+        self.pending = pending
+        self.pauseOffsets = pauseOffsets
+        self.quietRecheck = quietRecheck
+    }
 }
 
 package struct VoiceBoundaryProposal: Decodable, Sendable {
@@ -27,6 +37,9 @@ package struct VoiceBoundaryProposal: Decodable, Sendable {
 }
 
 /// One small structured Responses request, with the same in-memory HTTPS transport used by Check Model.
+/// The output and request time are intentionally bounded for live speech. An unusually long instruction
+/// may exceed the verbatim output budget before the session reaches its pending transcript limit.
+/// A partial classifier response is never used as an instruction.
 package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     private static let endpoint = URL(string: "https://api.openai.com/v1/responses")!
     private let key: String
@@ -141,5 +154,21 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     pending: "I was just saying to open a file" -> ignore "I was just saying to open a file"
     pending: "Switch to the folder unless" -> wait ""
     pending: "Launch the app, actually, cancel that" -> ignore "Launch the app, actually, cancel that"
+
+    Recovering from abandoned speech:
+    pauseOffsets lists approximate gaps in delivery as UTF-8 byte offsets in pending. The gaps are hints.
+    Silence and punctuation alone cannot establish a boundary, authorize an action, or abandon a fragment.
+    When the speaker clearly abandons an incomplete first thought and starts a distinct independent command,
+    return ignore with only the exact abandoned prefix before the fresh command. Leave the new command for the
+    next check. This can be clear with or without a pause, punctuation, or an explicit restart. The new words
+    must make sense as a fresh command and must not fill a missing argument, continue dictation or quoted speech,
+    or be subject to a condition, qualification, or negation from the earlier words. When uncertain, wait.
+    On a quietRecheck, return ignore only for a separable prefix with a distinct command already present after it.
+    Otherwise return wait. In particular, keep a lone unfinished fragment so that resumed speech can complete it.
+
+    pending: "Move the window to the. Open Safari." -> ignore "Move the window to the."
+    pending: "Move the window to the Open Safari." -> ignore "Move the window to the"
+    pending: "Move the window to the" after a pause -> wait ""
+    pending: "Move the window to the right" with a pause before " right" -> append "Move the window to the right"
     """
 }

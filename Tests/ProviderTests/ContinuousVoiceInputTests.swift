@@ -15,6 +15,8 @@ final class ContinuousVoiceInputTests: XCTestCase {
             let session = try XCTUnwrap(startup["session"] as? [String: Any])
             XCTAssertEqual(session["model"] as? String, "gpt-live-1.2")
             XCTAssertEqual(session["store"] as? Bool, false)
+            XCTAssertEqual(session["speech_eagerness"] as? String, "low")
+            XCTAssertTrue((session["instructions"] as? String)?.contains("processes the input transcript directly") ?? false)
             XCTAssertEqual((session["delegation"] as? [String: String])?["type"], "client")
             XCTAssertEqual(session["triggers"] != nil, decisions)
             XCTAssertNotNil(startup["event_id"] as? String)
@@ -130,6 +132,88 @@ final class ContinuousVoiceInputTests: XCTestCase {
         await finish(trial)
     }
 
+    func testQuietRecheckRunsOnceAndRecoversAbandonedPrefixBeforeFreshSpeech() async {
+        let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
+                                        quietPeriod: .milliseconds(120)))
+        await start(trial)
+        let fragment = "Move the window to the"
+        let fresh = " Open Safari."
+        trial.socket.push(delta(1, fragment))
+        await answer(trial, 1, pending: fragment, kind: .wait)
+        await answer(trial, 2, pending: fragment, kind: .append, prefix: fragment)
+        let quiet = await trial.classifier.inputs.last
+        XCTAssertEqual(quiet?.quietRecheck, true)
+        XCTAssertEqual(quiet?.pauseOffsets, [fragment.utf8.count])
+        await waitUntil { trial.outcomes == [.wait, .wait] }
+        try? await Task.sleep(for: .milliseconds(260))
+        let checksDuringSilence = await trial.classifier.inputs.count
+        XCTAssertEqual(checksDuringSilence, 2)
+        XCTAssertTrue(trial.instructions.isEmpty)
+
+        trial.socket.push(delta(2, fresh))
+        await answer(trial, 3, pending: fragment + fresh, kind: .ignore, prefix: fragment)
+        let resumed = await trial.classifier.inputs.last
+        XCTAssertEqual(resumed?.quietRecheck, false)
+        XCTAssertEqual(resumed?.pauseOffsets, [fragment.utf8.count])
+        await answer(trial, 4, pending: fresh, kind: .append, prefix: fresh)
+        await waitUntil { trial.instructions.map(\.text) == [fresh] }
+        XCTAssertEqual(trial.instructions.first?.startOffset, fragment.utf8.count)
+        XCTAssertEqual(trial.outcomes, [.wait, .wait, .ignore, .append])
+        trial.socket.push(delta(2, fresh))
+        try? await Task.sleep(for: .milliseconds(150))
+        let checksAfterReplay = await trial.classifier.inputs.count
+        XCTAssertEqual(checksAfterReplay, 4)
+        XCTAssertEqual(trial.instructions.map(\.text), [fresh])
+        await finish(trial)
+    }
+
+    func testQuietRecheckCanSeparateAFreshCommandAlreadyBuffered() async {
+        let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
+                                        quietPeriod: .milliseconds(120)))
+        await start(trial)
+        let abandoned = "Move the window to the."
+        let fresh = " Open Safari."
+        trial.socket.push(delta(1, abandoned + fresh))
+        await answer(trial, 1, pending: abandoned + fresh, kind: .wait)
+        await answer(trial, 2, pending: abandoned + fresh, kind: .ignore, prefix: abandoned)
+        XCTAssertTrue(trial.instructions.isEmpty)
+        await answer(trial, 3, pending: fresh, kind: .append, prefix: fresh)
+        await waitUntil { trial.instructions.map(\.text) == [fresh] }
+        let checks = await trial.classifier.inputs
+        XCTAssertEqual(checks.map(\.quietRecheck), [false, true, false])
+        XCTAssertEqual(checks.last?.pauseOffsets, [fresh.utf8.count])
+        await finish(trial)
+    }
+
+    func testQuietRecheckKeepsUnfinishedArgumentAndFencesItsLateResultAfterAbort() async {
+        let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
+                                        quietPeriod: .milliseconds(120)))
+        await start(trial)
+        let fragment = "Move the window to the"
+        let complete = fragment + " right"
+        trial.socket.push(delta(1, fragment))
+        await answer(trial, 1, pending: fragment, kind: .wait)
+        // Even a mistaken whole-span ignore during quiet must retain a lone unfinished instruction.
+        await answer(trial, 2, pending: fragment, kind: .ignore, prefix: fragment)
+        await waitUntil { trial.outcomes == [.wait, .wait] }
+        trial.socket.push(delta(2, " right"))
+        await answer(trial, 3, pending: complete, kind: .append, prefix: complete)
+        await waitUntil { trial.instructions.map(\.text) == [complete] }
+
+        let unresolved = " Enter the words"
+        trial.socket.push(delta(3, unresolved))
+        await answer(trial, 4, pending: unresolved, kind: .wait)
+        await waitUntil { await trial.classifier.inputs.count == 5 }
+        let checkBeforeAbort = await trial.classifier.inputs.last
+        XCTAssertEqual(checkBeforeAbort?.quietRecheck, true)
+        trial.input.abort()
+        let atAbort = trial.events.all.count
+        await trial.classifier.answer(.init(kind: .append, prefix: unresolved))
+        await finish(trial)
+        XCTAssertEqual(trial.events.all.count, atAbort)
+        XCTAssertEqual(trial.instructions.map(\.text), [complete])
+    }
+
     func testAbortFencesLateResultsAndWaitsForCloseAfterStoppingAudio() async throws {
         let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
                                         shutdownTimeout: .seconds(1)))
@@ -211,7 +295,9 @@ final class ContinuousVoiceInputTests: XCTestCase {
     func testRejectsReplayBeyondBoundedReceiptWindow() async {
         let trial = Trial(timing: .init(fallbackDelay: .seconds(4)))
         await start(trial)
-        for id in 1...514 { trial.socket.push(delta(id, " ")) }
+        for id in 1...513 { trial.socket.push(delta(id, " ")) }
+        // Distinct IDs can share an approximate timestamp, even after the receipt window has rolled over.
+        trial.socket.push(delta(514, " ", start: 51_300))
         await waitUntil { trial.deltaOffsets.count == 514 }
         trial.socket.push(delta(1, "Fixture replay"))
         await waitUntil { trial.failures == [.invalidTranscript] }
@@ -259,9 +345,10 @@ final class ContinuousVoiceInputTests: XCTestCase {
         try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
     }
 
-    private func delta(_ id: Int, _ text: String) -> String {
-        TranscriptionProtocol.json(["type": "session.input_transcript.delta", "event_id": "delta-\(id)",
-                                    "start_ms": id * 100, "end_ms": id * 100 + 99, "delta": text])
+    private func delta(_ id: Int, _ text: String, start: Int? = nil) -> String {
+        let start = start ?? id * 100
+        return TranscriptionProtocol.json(["type": "session.input_transcript.delta", "event_id": "delta-\(id)",
+                                           "start_ms": start, "end_ms": start + 99, "delta": text])
     }
 
     private func decision(_ id: String, source: Int, sourceType: String = "session.input_transcript.delta",

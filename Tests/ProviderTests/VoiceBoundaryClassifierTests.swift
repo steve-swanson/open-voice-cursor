@@ -9,7 +9,8 @@ final class VoiceBoundaryClassifierTests: XCTestCase {
           {"type":"output_text","text":"{\\"kind\\":\\"append\\",\\"prefix\\":\\" Fixture β\\"}"}]}]}
         """)
         let classifier = try OpenAIVoiceBoundaryClassifier(apiKey: fakeKey, transport: transport)
-        let input = VoiceBoundaryInput(recentContext: "Fixture α.", pending: " Fixture β\n Fixture γ")
+        let input = VoiceBoundaryInput(recentContext: "Fixture α.", pending: " Fixture β\n Fixture γ",
+                                       pauseOffsets: [11], quietRecheck: true)
         let result = try await classifier.classify(input)
         XCTAssertEqual(result.kind, .append)
         XCTAssertEqual(result.prefix, " Fixture β")
@@ -36,6 +37,8 @@ final class VoiceBoundaryClassifierTests: XCTestCase {
         let sentInput = try JSONDecoder().decode(VoiceBoundaryInput.self, from: Data(inputText.utf8))
         XCTAssertEqual(sentInput.recentContext, input.recentContext)
         XCTAssertEqual(sentInput.pending, input.pending)
+        XCTAssertEqual(sentInput.pauseOffsets, input.pauseOffsets)
+        XCTAssertEqual(sentInput.quietRecheck, true)
         let rawBody = String(decoding: try XCTUnwrap(request.httpBody), as: UTF8.self)
         XCTAssertFalse(rawBody.contains(fakeKey))
         XCTAssertFalse(rawBody.contains("input_audio"))
@@ -60,6 +63,9 @@ final class VoiceBoundaryClassifierTests: XCTestCase {
             "Keep the whole argument of a single action intact, including quoted dictation or a destination.",
             "A correction, exception, modifier, or condition affecting the earlier action is part of that action",
             "Include a leading conjunction already at the start of pending. Exclude a connector to the next step.",
+            "Silence and punctuation alone cannot establish a boundary, authorize an action, or abandon a fragment.",
+            "return ignore with only the exact abandoned prefix before the fresh command.",
+            "must not fill a missing argument, continue dictation or quoted speech",
         ] {
             XCTAssertTrue(guidance.contains(rule), rule)
         }
@@ -73,6 +79,9 @@ final class VoiceBoundaryClassifierTests: XCTestCase {
             #"pending: "I was just saying to open a file" -> ignore "I was just saying to open a file""#,
             #"pending: "Switch to the folder unless" -> wait """#,
             #"pending: "Launch the app, actually, cancel that" -> ignore "Launch the app, actually, cancel that""#,
+            #"pending: "Move the window to the. Open Safari." -> ignore "Move the window to the.""#,
+            #"pending: "Move the window to the Open Safari." -> ignore "Move the window to the""#,
+            #"pending: "Move the window to the right" with a pause before " right" -> append "Move the window to the right""#,
         ] {
             XCTAssertTrue(prompt.contains(example), example)
         }

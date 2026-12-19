@@ -97,7 +97,7 @@ package struct LiveHandsFreeInput: Sendable {
                      receive: @escaping @Sendable (Observation) async -> Void) async throws {
         try await withTaskCancellationHandler {
             defer { socket.close() }
-            let started = try await start(question: profile.question, within: handshakeTimeout)
+            let started = try await start(profile: profile, within: handshakeTimeout)
             try Task.checkCancellation()
             if !profile.continuous { await receive(.ready(started)) }
             let frames: AsyncStream<Data>
@@ -185,12 +185,12 @@ package struct LiveHandsFreeInput: Sendable {
         }
     }
 
-    private func start(question: String?, within timeout: Duration) async throws -> ContinuousClock.Instant {
+    private func start(profile: Profile, within timeout: Duration) async throws -> ContinuousClock.Instant {
         let id = UUID().uuidString
         return try await withThrowingTaskGroup(of: ContinuousClock.Instant.self) { group in
             defer { group.cancelAll() }
             group.addTask {
-                try await socket.send(Self.startMessage(question: question, id: id))
+                try await socket.send(Self.startMessage(profile: profile, id: id))
                 while !Task.isCancelled {
                     let raw = try await socket.receive()
                     let at = ContinuousClock.now
@@ -220,16 +220,18 @@ package struct LiveHandsFreeInput: Sendable {
         }
     }
 
-    private static func startMessage(question: String?, id: String) -> String {
+    private static func startMessage(profile: Profile, id: String) -> String {
         var session: [String: Any] = [
             "model": "gpt-live-1.2",
             "store": false,
-            "speech_eagerness": "high",
+            "speech_eagerness": profile.continuous ? "low" : "high",
             "audio": ["format": ["type": "audio/pcm", "rate": 24_000] as [String: Any]],
-            "instructions": "Listen to the speaker. Delegate actionable requests to the client. Wait for the client and do not claim any action was performed.",
+            "instructions": profile.continuous
+                ? "Listen silently. The client processes the input transcript directly. Do not speak, acknowledge, or delegate requests."
+                : "Listen to the speaker. Delegate actionable requests to the client. Wait for the client and do not claim any action was performed.",
             "delegation": ["type": "client"],
         ]
-        if let question {
+        if let question = profile.question {
             session["triggers"] = [[
                 "type": "decisions",
                 "event_type": inputDelta,
@@ -319,7 +321,8 @@ package struct LiveHandsFreeInput: Sendable {
                     transcriptStart = start
                 }
                 if let retiredTranscriptStart, let start = event.start_ms, start <= retiredTranscriptStart {
-                    // Beyond the receipt window, an old event cannot safely be distinguished from a replay.
+                    // start_ms is approximate and session-relative. Shared timestamps are valid within
+                    // the ID window. Beyond it, even an equal timestamp could be a replay, so fail closed.
                     throw Failure.invalidTranscript
                 }
                 sequence += 1

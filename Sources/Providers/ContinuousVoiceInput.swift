@@ -2,6 +2,10 @@ import Foundation
 
 /// A single opt-in listening session. Main-actor callbacks are ordered and can synchronously abort the session.
 /// The caller owns microphone permission, Execute consent, and the handling of each instruction.
+/// On Stop or Takeover, invalidate the action gate and call `abort()` synchronously. Await `teardown()`
+/// before opening a fresh instance under new consent. An ended session never resumes or replays its buffer.
+/// There is no client-side listening deadline. Provider closure, exhausted classification attempts, and the
+/// 16 KiB pending transcript limit end the session.
 @MainActor
 package final class ContinuousVoiceInput {
     package struct Instruction: Sendable, Equatable {
@@ -45,16 +49,19 @@ package final class ContinuousVoiceInput {
         let classificationTimeout: Duration
         let handshakeTimeout: Duration
         let shutdownTimeout: Duration
+        let quietPeriod: Duration
 
         package init(minimumInterval: Duration = .milliseconds(300), fallbackDelay: Duration = .milliseconds(550),
                      decisionDelay: Duration = .milliseconds(120), classificationTimeout: Duration = .seconds(7),
-                     handshakeTimeout: Duration = .seconds(8), shutdownTimeout: Duration = .seconds(2)) {
+                     handshakeTimeout: Duration = .seconds(8), shutdownTimeout: Duration = .seconds(2),
+                     quietPeriod: Duration = .milliseconds(1_250)) {
             self.minimumInterval = minimumInterval
             self.fallbackDelay = fallbackDelay
             self.decisionDelay = decisionDelay
             self.classificationTimeout = classificationTimeout
             self.handshakeTimeout = handshakeTimeout
             self.shutdownTimeout = shutdownTimeout
+            self.quietPeriod = quietPeriod
         }
     }
 
@@ -84,6 +91,11 @@ package final class ContinuousVoiceInput {
     private var recentContext = ""
     private var consumed = 0
     private var endOffset = 0
+    private var lastDeltaAt: ContinuousClock.Instant?
+    private var pauses: [Int] = []
+    /// Absolute transcript offsets identify the text revision independently of prefix consumption.
+    private var waitingOffset: Int?
+    private var quietCheckedOffset: Int?
     private var latestSource = 0
     private var lastCheckedSource = 0
     private var firstUnchecked: ContinuousClock.Instant?
@@ -153,6 +165,7 @@ package final class ContinuousVoiceInput {
         state = .ended
         pending = ""
         recentContext = ""
+        pauses.removeAll()
         timer?.cancel()
         timer = nil
         watchdog?.cancel()
@@ -207,6 +220,10 @@ package final class ContinuousVoiceInput {
             // Never classify a transcript whose unconsumed history had to be truncated.
             let bytes = delta.utf8.count
             guard bytes <= 16_384 - (endOffset - consumed) else { return fail(.transcriptLimit) }
+            // A gap in transcript delivery is only a hint. Record it before adding the new text,
+            // so the classifier can distinguish the two sides without changing a verbatim prefix.
+            if isQuiet(at: at) { rememberPause() }
+            lastDeltaAt = at
             latestSource = sequence
             endOffset += bytes
             pending += delta
@@ -225,10 +242,33 @@ package final class ContinuousVoiceInput {
         }
     }
 
+    private func isQuiet(at: ContinuousClock.Instant) -> Bool {
+        guard let lastDeltaAt else { return false }
+        return lastDeltaAt.advanced(by: timing.quietPeriod) <= at
+    }
+
+    private func rememberPause() {
+        guard endOffset > consumed, pauses.last != endOffset else { return }
+        if pauses.count == 8 { pauses.removeFirst() }
+        pauses.append(endOffset)
+    }
+
+    private var quietCheckDue: ContinuousClock.Instant? {
+        guard waitingOffset == endOffset, quietCheckedOffset != endOffset else { return nil }
+        return lastDeltaAt?.advanced(by: timing.quietPeriod)
+    }
+
     private func schedule() {
-        guard state == .listening, classification == nil, let firstUnchecked else { return }
-        let fallback = firstUnchecked.advanced(by: timing.fallbackDelay)
-        let earliest = min(fallback, decisionDue ?? fallback)
+        guard state == .listening, classification == nil else { return }
+        let earliest: ContinuousClock.Instant
+        if let firstUnchecked {
+            let fallback = firstUnchecked.advanced(by: timing.fallbackDelay)
+            earliest = min(fallback, decisionDue ?? fallback)
+        } else if let quietCheckDue {
+            earliest = quietCheckDue
+        } else {
+            return
+        }
         let due = max(earliest, lastRequest?.advanced(by: timing.minimumInterval) ?? earliest)
         guard due != scheduledFor else { return }
         timer?.cancel()
@@ -246,11 +286,19 @@ package final class ContinuousVoiceInput {
         scheduledFor = nil
         guard state == .listening, classification == nil, Self.hasWords(pending) else { return }
         let at = ContinuousClock.now
+        let quietRecheck = firstUnchecked == nil
+        if quietRecheck {
+            guard let quietCheckDue, quietCheckDue <= at else { return }
+            quietCheckedOffset = endOffset
+        }
+        if isQuiet(at: at) { rememberPause() }
         lastRequest = at
         lastCheckedSource = latestSource
         firstUnchecked = nil
         decisionDue = nil
-        let check = Check(input: VoiceBoundaryInput(recentContext: recentContext, pending: pending),
+        let check = Check(input: VoiceBoundaryInput(recentContext: recentContext, pending: pending,
+                                                    pauseOffsets: pauses.map { $0 - consumed },
+                                                    quietRecheck: quietRecheck),
                           endOffset: endOffset)
         observe(.metric(.boundaryRequest(endOffset: check.endOffset, at: at)))
         guard state == .listening else { return }
@@ -281,6 +329,7 @@ package final class ContinuousVoiceInput {
         if proposal.kind == .wait {
             guard proposal.prefix.isEmpty else { return retry(.invalid, check: check, at: at) }
             classifierFailures = 0
+            waitingOffset = check.endOffset
             return record(.wait, check: check, at: at)
         }
 
@@ -290,10 +339,16 @@ package final class ContinuousVoiceInput {
             return retry(.invalid, check: check, at: at)
         }
         classifierFailures = 0
+        let hasSnapshotSuffix = Self.hasWords(check.input.pending.utf8.dropFirst(prefix.utf8.count))
+        // Rechecking the same speech during quiet may recover a separable abandoned prefix.
+        // It cannot issue an action or drop an unresolved fragment at the end of the buffer.
+        if check.input.quietRecheck && (proposal.kind != .ignore || !hasSnapshotSuffix) {
+            return record(.wait, check: check, at: at)
+        }
         let end = pending.index(pending.startIndex, offsetBy: prefix.count, limitedBy: pending.endIndex)
         guard let end, pending[..<end].utf8.elementsEqual(prefix.utf8),
               // If new words overtook a result at the snapshot edge, the old result could omit a qualifier.
-              endOffset == check.endOffset || Self.hasWords(check.input.pending.utf8.dropFirst(prefix.utf8.count))
+              endOffset == check.endOffset || hasSnapshotSuffix
         else {
             if firstUnchecked == nil { firstUnchecked = at }
             return record(.stale, check: check, at: at)
@@ -302,6 +357,7 @@ package final class ContinuousVoiceInput {
         let start = consumed
         consumed += prefix.utf8.count
         pending = String(pending[end...])
+        pauses.removeAll { $0 <= consumed }
         recentContext = Self.contextTail(recentContext + prefix)
         if Self.hasWords(pending), firstUnchecked == nil { firstUnchecked = at.advanced(by: .zero - timing.fallbackDelay) }
         let instruction = Instruction(text: prefix, startOffset: start, endOffset: consumed, at: at)
@@ -327,7 +383,7 @@ package final class ContinuousVoiceInput {
         classifierFailures += 1
         record(outcome, check: check, at: at)
         if classifierFailures >= 2 { return fail(.classifierUnavailable) }
-        if firstUnchecked == nil { firstUnchecked = at }
+        if firstUnchecked == nil, !check.input.quietRecheck { firstUnchecked = at }
     }
 
     private func record(_ outcome: BoundaryOutcome, check: Check, at: ContinuousClock.Instant) {
