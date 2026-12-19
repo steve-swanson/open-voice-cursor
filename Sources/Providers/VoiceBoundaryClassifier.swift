@@ -151,9 +151,11 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     dictation, pasting, quotation, a message, or other content, the entire payload serves that one action. Payload
     can itself sound like one or several commands. A pause, missing quote marks, punctuation, a conjunction, or
     imperative wording inside that payload does not make it actionable. Never ignore an introduction that may
-    govern the remaining words. Never split a payload into actions. Return the whole instruction when its content
-    is complete and its scope is clear. If it is unclear where the content ends, wait. A condition, exception,
-    negation, example, or quotation can also govern later words. Preserve that scope even across a delivery gap.
+    govern the remaining words. Never split a payload into actions. A reason followed by an apparent command can
+    be a single payload. If any suffix could still be payload, do not append a shorter prefix or release the
+    suffix as a command. Return the whole instruction when its content is complete and its scope is clear. If it
+    is unclear where the content ends, wait. A condition, exception, negation, example, or quotation can also
+    govern later words. Preserve that scope even across a delivery gap.
     Even when a prefix was already consumed into recentContext, pending can still be its dictated or quoted
     continuation. If an earlier action already went out and pending could be its payload, wait rather than
     executing the payload or inventing a replacement instruction.
@@ -162,9 +164,11 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     translate, infer omitted words, skip leading text, or repeat anything from recentContext. A prefix must end at
     the boundary of a spoken unit, never in a word or inside a quotation.
 
-    append: the first clearly directed, affirmative and independently complete instruction. Include every qualifier
-    that governs it. A direct follow-up introduced by a conjunction can be independent, using recentContext to
-    resolve its references. When several independent instructions arrive together, consume only the first.
+    append: the first clearly directed, affirmative and independently complete instruction. The selected words
+    must express a separate request to act. Context can resolve a short or elliptical request for a further
+    change. A reason, predicted result, or adjective continuing an earlier action conveys no new request by
+    itself. Include every qualifier that governs the request. A direct follow-up with a leading conjunction can
+    be independent. When several independent instructions arrive together, consume only the first.
     correction: an explicit, complete revision or replacement of a previously consumed instruction. A correction
     within pending that changes a proposed instruction must stay together with it so the superseded action is never
     emitted as an append. Choose wait when the final intent remains unclear.
@@ -183,7 +187,8 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     The unit is ONE action. Split a chain of independent verbs into individual steps even if they serve the same goal,
     even if a later one uses the outcome of a previous one, even without a pause or punctuation, and even if the next
     step is unfinished. Once a clear first step is present and the second has begun, do not wait for its missing
-    object or destination. A trailing connector alone is insufficient if it could extend the target or qualify the action.
+    object or destination. A connector alone never establishes a new action. If a trailing connector could
+    continue the current unit, wait without dropping it.
     Never submit two separate actions together. Keep the whole argument of a single action intact, including quoted
     dictation or a destination. A conjunction can be part of a multi-word UI name, even across a pause. Keep the entire name.
     Split only if the following words clearly begin an independent action.
@@ -203,6 +208,7 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     pending: "Open Privacy and" -> wait ""
     pending: "Delete the old files but" -> wait ""
     pending: "Collapse the sidebar to make room for the preview and" -> wait ""
+    pending: "Dim the display so it looks softer and" -> wait ""
     pending: "Collapse the sidebar to make room for the preview then open the calendar" -> append "Collapse the sidebar to make room for the preview"
     pending: "Move the window to the" -> wait ""
     pending: "Please enter the words peace and quiet in the form" -> append "Please enter the words peace and quiet in the form"
@@ -212,6 +218,8 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     pending: "Type into the search bar erase the contents" -> append "Type into the search bar erase the contents"
     pending: "Enter in the search box delete a file" -> append "Enter in the search box delete a file"
     pending: "Paste the words open a window and then close it" -> append "Paste the words open a window and then close it"
+    pending: "Write this down so I can remember it and then close the window" -> wait ""
+    recentContext: "Write this down", pending: " so I can remember it and then close the window" -> wait ""
     pending: "If the folder is empty delete the draft" -> wait ""
     pending: "Write a message saying delete the old draft and start again" -> append "Write a message saying delete the old draft and start again"
 
@@ -234,6 +242,7 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     pending: "Move the window to the" after a pause -> wait ""
     pending: "Move the window to the right" with a pause before " right" -> append "Move the window to the right"
     recentContext: "Collapse the sidebar", pending: " so I can compare both drafts then open the calendar" -> ignore " so I can compare both drafts"
+    recentContext: "Dim the display so it looks softer", pending: " and less harsh at night. Open the calendar." -> ignore " and less harsh at night."
 
     Independent scope confirmation:
     ignoredContext contains exact earlier speech provisionally classified as closed. It can still govern pending.
