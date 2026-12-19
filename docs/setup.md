@@ -51,14 +51,20 @@ Ask about what is on the screen, such as "Summarize this page", and the answer a
 
 ## Experimental GPT-Live hands-free
 
-With **OpenAI** selected, open **Settings… → Hands-Free Speech** before starting Execute. **GPT-Transcribe (Standard)** waits for a complete sentence. **GPT-Live 1.2 without Decisions** checks for complete independent instructions as speech arrives. **GPT-Live 1.2 with Decisions** adds hints that can trigger an earlier check. Either Live option can start real actions while you are still speaking. Incorrect actions and corrections cannot recall input already sent to macOS.
+With **OpenAI** selected, open **Settings… → Hands-Free Speech** before starting Execute. **GPT-Transcribe (Standard)** waits for a complete sentence. **GPT-Live 1.2 without Decisions** checks for complete independent instructions as speech arrives. **GPT-Live 1.2 with Decisions** adds hints that can trigger an earlier check. Either Live option can start real actions while you are still speaking. Commands already sent to macOS cannot be recalled.
 
 1. Choose a Live mode. Execute still needs Screen Recording and Accessibility. Choose **Start Now**, then move the mouse or press a key so the takeover listener sees you. Allow Microphone when prompted. Your OpenAI key needs access to GPT-Live 1.2, the Responses boundary model and your planning model.
 2. From an idle session, press Right Command twice or use **Talk**. Wait for **Connecting GPT-Live** to give way to **Listening**. The microphone continuously streams to OpenAI while Live Talk is on. A single talk-key hold keeps the current stream and does not interrupt the task.
-3. Open [Voice Click Test](voice-test.html) as a local HTML file in your browser. When the capsule shows **Listening**, click **Start trial** on the page. Speak five click instructions in one flow, in any order, then click **Mark speech ended**. Compare **Before marker** with the numbered click log, including repeats and later clicks. Choose **Reset** before the next trial. The marker is manual, and elapsed times start at **Start trial**.
+3. Open [Voice Click Test](voice-test.html) as a local HTML file and keep the browser in front on your main display. When the capsule shows **Listening**, click **Start trial** and say this in one flow at a normal pace.
+
+   > Click the button labeled Sun, then click the button labeled Tree, then click the button labeled Moon, then click the button labeled Fish, and finally click the button labeled Star.
+
+   Click **Mark speech ended** by hand as soon as you finish speaking. The first click can lag and the last click can arrive after the marker. Compare **Before marker** with the numbered click log. Elapsed times start at **Start trial**. Choose **Reset** before the next trial.
 4. Press **Esc** to drop pending speech and pause any active task, or **Stop** to end it. Opening the task field also closes Live Talk and drops pending speech. A failure ends the stream and requires a deliberate **Talk** to try again. For rollback, choose **End Session**, switch to **GPT-Transcribe (Standard)** in **Settings…**, and choose **Start Now** again.
 
-The classifier gets the transcript and recent speech context via OpenAI Responses (`gpt-5.6-luna`, storage off). GPT-Live, classification, and optional Decisions can add cost. Pending unclassified words expire once the oldest has waited 20 seconds, even as subsequent words arrive. Each new instruction has its own age. Both pending text and accumulated ignored speech have a 16 KiB cap. These limits apply to pending words, while listening can continue as instructions are resolved. An incomplete ending is dropped. Ambiguous requests, names and dictation can still be split incorrectly or require more speech before the model acts. Silence and audio levels by themselves do not hold or stop execution.
+The classifier gets the transcript and speech context, including earlier confirmed speech, via OpenAI Responses (`gpt-5.6-luna`, storage off). GPT-Live, classification, and optional Decisions can add cost.
+
+Live Talk ends if pending speech and retained ignored speech together exceed 16 KiB or if the oldest unresolved word has waited 20 seconds. The timer applies only to unresolved words. Listening can continue across complete instructions. An incomplete ending or mixed conversation can leave the classifier waiting for more context or unable to agree on an instruction. If it stalls or ends, restart **Talk** from idle and state the remaining instruction clearly. Silence and audio levels by themselves do not hold or stop execution.
 
 ## Known limits
 
