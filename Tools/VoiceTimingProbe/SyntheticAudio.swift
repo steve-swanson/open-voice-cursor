@@ -25,7 +25,7 @@ struct Signal {
 }
 
 @MainActor
-private final class SpeechRenderer {
+final class SpeechRenderer {
     private let synthesizer = AVSpeechSynthesizer()
 
     func render(_ text: String) async throws -> Data {
@@ -112,7 +112,10 @@ final class PairedAudio: @unchecked Sendable {
         let secondStart: ContinuousClock.Instant
     }
 
-    private let signal: Signal
+    private let segments: [Data]
+    private let firstEndBytes: Int
+    private let secondStartBytes: Int
+    private let paired: Bool
     private let lock = NSLock()
     private var subscribers: [Side: AsyncStream<Data>.Continuation] = [:]
     private var ready = false
@@ -122,9 +125,24 @@ final class PairedAudio: @unchecked Sendable {
     private var droppedCount = 0
     private var worstSlip: Duration = .zero
 
-    init(_ signal: Signal) { self.signal = signal }
+    convenience init(_ signal: Signal) {
+        let firstEnd = signal.leadIn.count + signal.first.count
+        self.init(segments: signal.segments, firstEndBytes: firstEnd,
+                  secondStartBytes: firstEnd + signal.gap.count, paired: true)
+    }
 
-    var expectedBytes: Int { signal.segments.reduce(0) { $0 + $1.count } }
+    init(segments: [Data], firstEndBytes: Int, secondStartBytes: Int, paired: Bool = false) {
+        self.segments = segments
+        self.firstEndBytes = firstEndBytes
+        self.secondStartBytes = secondStartBytes
+        self.paired = paired
+    }
+
+    static func duration(bytes: Int) -> Duration {
+        .nanoseconds(Int64(bytes) * 1_000_000_000 / Int64(Signal.bytesPerSecond))
+    }
+
+    var expectedBytes: Int { segments.reduce(0) { $0 + $1.count } }
     var timing: Timing? { lock.withLock { markers } }
     var dropped: Int { lock.withLock { droppedCount } }
     var scheduleSlip: Duration { lock.withLock { worstSlip } }
@@ -162,25 +180,21 @@ final class PairedAudio: @unchecked Sendable {
     }
 
     private func startIfReady() {
-        guard !stopped, ready, subscribers.count == 2, player == nil else { return }
+        guard !stopped, ready, subscribers.count == (paired ? 2 : 1), player == nil else { return }
         player = Task { [weak self] in await self?.play() }
     }
 
     private func play() async {
         let origin = ContinuousClock.now
-        func marker(_ bytes: Int) -> ContinuousClock.Instant {
-            origin + .nanoseconds(Int64(bytes) * 1_000_000_000 / Int64(Signal.bytesPerSecond))
-        }
-
-        let firstEnd = signal.leadIn.count + signal.first.count
-        let schedule = Timing(origin: origin, firstEnd: marker(firstEnd), secondStart: marker(firstEnd + signal.gap.count))
+        let schedule = Timing(origin: origin, firstEnd: origin + Self.duration(bytes: firstEndBytes),
+                              secondStart: origin + Self.duration(bytes: secondStartBytes))
         lock.withLock { markers = schedule }
         var bytes = 0
-        for segment in signal.segments {
+        for segment in segments {
             for start in stride(from: 0, to: segment.count, by: 960) {
                 let frame = segment.subdata(in: start..<min(start + 960, segment.count))
                 bytes += frame.count
-                let deadline = marker(bytes)
+                let deadline = origin + Self.duration(bytes: bytes)
                 do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
                 lock.withLock {
                     worstSlip = max(worstSlip, deadline.duration(to: .now))
@@ -190,6 +204,7 @@ final class PairedAudio: @unchecked Sendable {
                 }
             }
         }
+        guard paired else { return }
         // Let both sockets finish sending the tail before closing Live.
         do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
         // Live closes after the tail. Baseline must stay open until its caller aborts it.

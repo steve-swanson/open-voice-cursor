@@ -8,6 +8,10 @@ enum VoiceTimingProbe {
     @MainActor
     static func main() async {
         let arguments = Array(CommandLine.arguments.dropFirst())
+        if let mode = arguments.first, ["--check-stream", "--live-stream"].contains(mode) {
+            await runContinuous(arguments)
+            return
+        }
         if arguments == ["--check-audio"] {
             do {
                 let signal = try await Signal.render()
@@ -20,7 +24,7 @@ enum VoiceTimingProbe {
         }
         guard arguments == ["--live"], let key = ProcessInfo.processInfo.environment["OPENAI_API_KEY"],
               !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            print("Use --check-audio offline, or --live with OPENAI_API_KEY supplied in the process environment.")
+            print("Use --check-audio or --check-stream offline, or --live or --live-stream with OPENAI_API_KEY in the process environment.")
             exit(2)
         }
         let signal: Signal

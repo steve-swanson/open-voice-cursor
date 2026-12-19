@@ -31,7 +31,7 @@ final class AudioMeter: TranscriptionSocket, @unchecked Sendable {
               let pcm = Data(base64Encoded: base64) else { return }
         lock.withLock {
             count.bytes += pcm.count
-            let deadline = origin + .nanoseconds(Int64(count.bytes) * 1_000_000_000 / Int64(Signal.bytesPerSecond))
+            let deadline = origin + PairedAudio.duration(bytes: count.bytes)
             count.lag = max(count.lag, deadline.duration(to: at))
         }
     }
