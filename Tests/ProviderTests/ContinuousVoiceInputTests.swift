@@ -171,6 +171,38 @@ final class ContinuousVoiceInputTests: XCTestCase {
         await finish(trial)
     }
 
+    func testRecoversFreshActionAfterLateExplanationOfIssuedAction() async {
+        let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
+                                        quietPeriod: .seconds(1)))
+        await start(trial)
+        let first = "Collapse the sidebar"
+        let explanation = " so I can compare both résumés"
+        let next = " then open the calendar."
+        trial.socket.push(delta(1, first))
+        await answer(trial, 1, pending: first, kind: .append, prefix: first)
+        await waitUntil { trial.instructions.map(\.text) == [first] }
+
+        trial.socket.push(delta(2, explanation))
+        await answer(trial, 2, pending: explanation, kind: .wait)
+        await waitUntil { trial.outcomes == [.append, .wait] }
+        XCTAssertEqual(trial.instructions.map(\.text), [first])
+
+        let pending = explanation + next
+        trial.socket.push(delta(3, next))
+        await answer(trial, 3, pending: pending, kind: .ignore, prefix: explanation)
+        await answer(trial, 4, pending: pending, kind: .freshAppend, prefix: pending)
+        await answer(trial, 5, pending: pending, kind: .ignore, prefix: explanation)
+        await waitUntil { trial.instructions.map(\.text) == [first, next] }
+
+        let checks = await trial.classifier.inputs
+        XCTAssertEqual(checks.dropFirst().map(\.recentContext), Array(repeating: first, count: 4))
+        XCTAssertEqual(checks.map(\.proposedIgnoreBytes), [nil, nil, nil, explanation.utf8.count, nil])
+        XCTAssertEqual(trial.instructions.last?.startOffset, (first + explanation).utf8.count)
+        XCTAssertEqual(trial.instructions.last?.endOffset, (first + pending).utf8.count)
+        XCTAssertEqual(trial.outcomes, [.append, .wait, .ignore, .wait, .append])
+        await finish(trial)
+    }
+
     func testQuietRecheckCanSeparateAFreshCommandAlreadyBuffered() async {
         let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
                                         quietPeriod: .milliseconds(120)))

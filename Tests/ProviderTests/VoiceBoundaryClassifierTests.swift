@@ -65,6 +65,10 @@ final class VoiceBoundaryClassifierTests: XCTestCase {
             "A conjunction can be part of a multi-word UI name, even across a pause.",
             "Split only if the following words clearly begin an independent action.",
             "A correction, exception, modifier, or condition affecting the earlier action is part of that action",
+            "A reason, purpose, or descriptive detail belongs to the action it explains, even if it contains verbs.",
+            "If it is still unfolding at the stream edge, including after a dangling connector, wait.",
+            "If pending starts with a late explanation of an already issued action in recentContext, wait unless a distinct fresh command follows outside its scope.",
+            "Then return ignore with only the exact explanatory prefix, leaving the next command and its connector in pending.",
             "Include a leading conjunction already at the start of pending. Exclude a connector to the next step.",
             "Silence and punctuation alone cannot establish a boundary, authorize an action, or abandon a fragment.",
             "return ignore with only the exact abandoned prefix before the fresh command.",
@@ -99,6 +103,10 @@ final class VoiceBoundaryClassifierTests: XCTestCase {
             #"pending: "Enter in the search box delete a file" -> append "Enter in the search box delete a file""#,
             #"pending: "Paste the words open a window and then close it" -> append "Paste the words open a window and then close it""#,
             #"pending: "If the folder is empty delete the draft" -> wait """#,
+            #"pending: "Collapse the sidebar to make room for the preview and" -> wait """#,
+            #"pending: "Collapse the sidebar to make room for the preview then open the calendar" -> append "Collapse the sidebar to make room for the preview""#,
+            #"recentContext: "Collapse the sidebar", pending: " so I can compare both drafts then open the calendar" -> ignore " so I can compare both drafts""#,
+            #"recentContext: "Collapse the sidebar", proposedIgnoreBytes: 29, pending: " so I can compare both drafts then open the calendar" -> fresh_append " so I can compare both drafts then open the calendar""#,
         ] {
             XCTAssertTrue(prompt.contains(example), example)
         }

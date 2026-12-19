@@ -188,8 +188,10 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     dictation or a destination. A conjunction can be part of a multi-word UI name, even across a pause. Keep the entire name.
     Split only if the following words clearly begin an independent action.
     A correction, exception, modifier, or condition affecting the earlier action is part of that
-    action, never a new task. Include a leading conjunction already at the start of pending. Exclude a connector to
-    the next step.
+    action, never a new task. A reason, purpose, or descriptive detail belongs to the action it explains, even if
+    it contains verbs. Include it with the action while both are pending. If it is still unfolding at the stream
+    edge, including after a dangling connector, wait. Include a leading conjunction already at the start of
+    pending. Exclude a connector to the next step.
 
     Examples (only the verbatim prefix indicated may be consumed):
     pending: "Launch a text editor and start a document" -> append "Launch a text editor"
@@ -200,6 +202,8 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     pending: "Open Privacy and Security and then search for" -> append "Open Privacy and Security"
     pending: "Open Privacy and" -> wait ""
     pending: "Delete the old files but" -> wait ""
+    pending: "Collapse the sidebar to make room for the preview and" -> wait ""
+    pending: "Collapse the sidebar to make room for the preview then open the calendar" -> append "Collapse the sidebar to make room for the preview"
     pending: "Move the window to the" -> wait ""
     pending: "Please enter the words peace and quiet in the form" -> append "Please enter the words peace and quiet in the form"
     pending: "I was just saying to open a file" -> ignore "I was just saying to open a file"
@@ -219,6 +223,9 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     next check. This can be clear with or without a pause, punctuation, or an explicit restart. The new words
     must make sense as a fresh command and must not fill a missing argument, continue dictation or quoted speech,
     or be subject to a condition, qualification, or negation from the earlier words. When uncertain, wait.
+    If pending starts with a late explanation of an already issued action in recentContext, wait unless a distinct
+    fresh command follows outside its scope. Then return ignore with only the exact explanatory prefix, leaving
+    the next command and its connector in pending.
     On a quietRecheck, return ignore only for a separable prefix with a distinct command already present after it.
     Otherwise return wait. In particular, keep a lone unfinished fragment so that resumed speech can complete it.
 
@@ -226,6 +233,7 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     pending: "Move the window to the Open Safari." -> ignore "Move the window to the"
     pending: "Move the window to the" after a pause -> wait ""
     pending: "Move the window to the right" with a pause before " right" -> append "Move the window to the right"
+    recentContext: "Collapse the sidebar", pending: " so I can compare both drafts then open the calendar" -> ignore " so I can compare both drafts"
 
     Independent scope confirmation:
     ignoredContext contains exact earlier speech provisionally classified as closed. It can still govern pending.
@@ -245,6 +253,7 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
 
     proposedIgnoreBytes: 24, pending: "Type into the search bar erase the contents" -> wait ""
     proposedIgnoreBytes: 23, pending: "Move the window to the. Open Safari." -> fresh_append "Move the window to the. Open Safari."
+    recentContext: "Collapse the sidebar", proposedIgnoreBytes: 29, pending: " so I can compare both drafts then open the calendar" -> fresh_append " so I can compare both drafts then open the calendar"
     ignoredContext: "Enter in the search box", pending: " delete a file" -> wait ""
     """
 }
