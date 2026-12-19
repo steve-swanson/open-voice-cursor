@@ -61,6 +61,8 @@ final class VoiceBoundaryClassifierTests: XCTestCase {
             "even without a pause or punctuation",
             "Once a clear first step is present and the second has begun, do not wait for the rest.",
             "Keep the whole argument of a single action intact, including quoted dictation or a destination.",
+            "A conjunction can be part of a multi-word UI name, even across a pause.",
+            "Split only if the following words clearly begin an independent action.",
             "A correction, exception, modifier, or condition affecting the earlier action is part of that action",
             "Include a leading conjunction already at the start of pending. Exclude a connector to the next step.",
             "Silence and punctuation alone cannot establish a boundary, authorize an action, or abandon a fragment.",
@@ -79,6 +81,8 @@ final class VoiceBoundaryClassifierTests: XCTestCase {
             #"pending: "Launch a text editor and start a document" -> append "Launch a text editor""#,
             #"pending: " and select all the text then copy it and switch to the" -> append " and select all the text""#,
             #"pending: "Change the window size and then open the" -> append "Change the window size""#,
+            #"pending: "Choose the preset called Sort and Filter" with a pause before " Sort" -> append "Choose the preset called Sort and Filter""#,
+            #"pending: "Open Privacy and Security and then search for" -> append "Open Privacy and Security""#,
             #"pending: "Move the window to the" -> wait """#,
             #"pending: "Please enter the words peace and quiet in the form" -> append "Please enter the words peace and quiet in the form""#,
             #"pending: "I was just saying to open a file" -> ignore "I was just saying to open a file""#,
@@ -101,6 +105,9 @@ final class VoiceBoundaryClassifierTests: XCTestCase {
             (.init(recentContext: "", pending: "Type into the search bar erase the contents",
                    pauseOffsets: [24], proposedIgnoreBytes: 24),
              ["wait", "fresh_append", "fresh_correction", "fresh_cancel"]),
+            (.init(recentContext: "", pending: "It rained. The path is wet.",
+                   proposedIgnoreBytes: "It rained.".utf8.count, allowsIgnoreExtension: true),
+             ["wait", "ignore", "fresh_append", "fresh_correction", "fresh_cancel"]),
             (.init(recentContext: "", pending: " delete a file", ignoredContext: "Enter in the search box"),
              ["wait", "ignore", "fresh_append", "fresh_correction", "fresh_cancel"]),
             (.init(recentContext: "", pending: "Open Safari."),
@@ -120,6 +127,7 @@ final class VoiceBoundaryClassifierTests: XCTestCase {
             XCTAssertEqual(sent.pauseOffsets, input.pauseOffsets)
             XCTAssertEqual(sent.ignoredContext, input.ignoredContext)
             XCTAssertEqual(sent.proposedIgnoreBytes, input.proposedIgnoreBytes)
+            XCTAssertEqual(sent.allowsIgnoreExtension, input.allowsIgnoreExtension)
             let text = try XCTUnwrap(body["text"] as? [String: Any])
             let format = try XCTUnwrap(text["format"] as? [String: Any])
             let schema = try XCTUnwrap(format["schema"] as? [String: Any])

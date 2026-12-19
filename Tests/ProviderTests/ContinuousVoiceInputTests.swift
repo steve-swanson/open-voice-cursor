@@ -251,20 +251,64 @@ final class ContinuousVoiceInputTests: XCTestCase {
         }
     }
 
-    func testWholeIgnoreStillProvidesExactScopeForLaterSpeech() async {
+    func testWholeIgnoreRequiresConfirmationOfOriginalPrefixAndFreshAction() async {
         let trial = Trial()
         await start(trial)
-        let introduction = "Enter in the search box"
-        let payload = " delete a file"
+        let introduction = "Write a café notice that says"
+        let payload = " print the schedule"
         trial.socket.push(delta(1, introduction))
         await answer(trial, 1, pending: introduction, kind: .ignore, prefix: introduction)
         await waitUntil { trial.outcomes == [.ignore] }
         trial.socket.push(delta(2, payload))
-        await answer(trial, 2, pending: payload, kind: .append, prefix: payload)
+        await answer(trial, 2, pending: introduction + payload, kind: .freshAppend, prefix: payload)
         let scope = await trial.classifier.inputs.last
-        XCTAssertEqual(scope?.ignoredContext, introduction)
+        XCTAssertEqual(scope?.proposedIgnoreBytes, introduction.utf8.count)
+        XCTAssertEqual(scope?.ignoredContext, "")
         await waitUntil { trial.outcomes == [.ignore, .wait] }
+        let morePayload = " in large letters"
+        trial.socket.push(delta(3, morePayload))
+        await answer(trial, 3, pending: introduction + payload + morePayload, kind: .wait)
+        let resumed = await trial.classifier.inputs.last
+        XCTAssertEqual(resumed?.proposedIgnoreBytes, introduction.utf8.count)
+        await waitUntil { trial.outcomes == [.ignore, .wait, .wait] }
         XCTAssertTrue(trial.instructions.isEmpty)
+        await finish(trial)
+    }
+
+    func testWholeIgnoredChatCanStayIdleAndExtendBeforeAnIndependentAction() async {
+        let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
+                                        quietPeriod: .milliseconds(70), pendingSpeechTimeout: .milliseconds(300)))
+        await start(trial)
+        let chat = "The café was busy today."
+        let moreChat = " Their patio was full."
+        let aside = " It was sunny."
+        let command = " Open the calendar."
+        trial.socket.push(delta(1, chat))
+        await answer(trial, 1, pending: chat, kind: .ignore, prefix: chat)
+        await waitUntil { trial.outcomes == [.ignore] }
+        trial.socket.push(delta(2, moreChat))
+        await answer(trial, 2, pending: chat + moreChat, kind: .ignore, prefix: chat + moreChat)
+        await waitUntil { trial.outcomes == [.ignore, .ignore] }
+        trial.socket.push(delta(3, "  "))
+        await waitUntil { trial.deltaOffsets.count == 3 }
+        try? await Task.sleep(for: .milliseconds(400))
+        let checksAfterQuiet = await trial.classifier.inputs.count
+        XCTAssertEqual(checksAfterQuiet, 2)
+        XCTAssertTrue(trial.failures.isEmpty)
+        XCTAssertTrue(trial.instructions.isEmpty)
+
+        let prefix = chat + moreChat + "  " + aside
+        trial.socket.push(delta(4, aside + command))
+        await answer(trial, 3, pending: prefix + command, kind: .ignore, prefix: prefix)
+        await answer(trial, 4, pending: prefix + command, kind: .freshAppend, prefix: prefix + command)
+        await waitUntil { trial.instructions.map(\.text) == [command] }
+        let checks = await trial.classifier.inputs
+        XCTAssertEqual(checks.dropFirst(2).first?.proposedIgnoreBytes, (chat + moreChat).utf8.count)
+        XCTAssertEqual(checks.dropFirst(2).first?.allowsIgnoreExtension, true)
+        XCTAssertEqual(checks.dropFirst(3).first?.proposedIgnoreBytes, prefix.utf8.count)
+        XCTAssertNil(checks.dropFirst(3).first?.allowsIgnoreExtension)
+        XCTAssertEqual(trial.instructions.first?.startOffset, prefix.utf8.count)
+        XCTAssertEqual(trial.instructions.first?.endOffset, (prefix + command).utf8.count)
         await finish(trial)
     }
 
@@ -321,6 +365,27 @@ final class ContinuousVoiceInputTests: XCTestCase {
         trial.socket.push(delta(3, "Fresh fixture."))
         await answer(trial, 2, pending: "    Fresh fixture.", kind: .append, prefix: "    Fresh fixture.")
         await waitUntil { trial.instructions.count == 2 }
+        await finish(trial)
+    }
+
+    func testPartialConsumptionKeepsOriginalExpiryForWordsInTheSameDelta() async {
+        let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
+                                        pendingSpeechTimeout: .seconds(1)))
+        await start(trial)
+        let chat = "The room was warm."
+        trial.socket.push(delta(1, chat))
+        await answer(trial, 1, pending: chat, kind: .ignore, prefix: chat)
+        await waitUntil { trial.outcomes == [.ignore] }
+
+        let action = " Open the calendar."
+        let remainder = " Then switch to the"
+        trial.socket.push(delta(2, action + remainder))
+        await waitUntil { await trial.classifier.inputs.count == 2 }
+        try? await Task.sleep(for: .milliseconds(450))
+        await answer(trial, 2, pending: chat + action + remainder, kind: .freshAppend, prefix: chat + action)
+        await answer(trial, 3, pending: remainder, kind: .wait)
+        await waitUntil(0.75) { trial.failures == [.pendingSpeechExpired] }
+        XCTAssertEqual(trial.instructions.map(\.text), [action])
         await finish(trial)
     }
 
@@ -394,6 +459,21 @@ final class ContinuousVoiceInputTests: XCTestCase {
         let oversizedChecks = await large.classifier.inputs.count
         XCTAssertEqual(oversizedChecks, 0)
         await finish(large)
+    }
+
+    func testTranscriptLimitIncludesRetainedIgnoredSpeech() async {
+        let trial = Trial()
+        await start(trial)
+        let chat = String(repeating: "That was fun. ", count: 1_100)
+        trial.socket.push(delta(1, chat))
+        await answer(trial, 1, pending: chat, kind: .ignore, prefix: chat)
+        await waitUntil { trial.outcomes == [.ignore] }
+        trial.socket.push(delta(2, String(repeating: "More chat. ", count: 190)))
+        await waitUntil { trial.failures == [.transcriptLimit] }
+        let checks = await trial.classifier.inputs.count
+        XCTAssertEqual(checks, 1)
+        XCTAssertTrue(trial.instructions.isEmpty)
+        await finish(trial)
     }
 
     func testCorrelatedReadinessAndMissingTranscriptIDFailClosed() async throws {

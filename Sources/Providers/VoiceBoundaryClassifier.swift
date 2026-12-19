@@ -17,15 +17,18 @@ package struct VoiceBoundaryInput: Codable, Sendable {
     package let ignoredContext: String
     /// A proposed ignored prefix still present in pending, measured in UTF-8 bytes.
     package let proposedIgnoreBytes: Int?
+    /// The proposed boundary came from a prior whole ignore and can extend over new non-action speech.
+    package let allowsIgnoreExtension: Bool?
 
     package init(recentContext: String, pending: String, pauseOffsets: [Int] = [], quietRecheck: Bool = false,
-                 ignoredContext: String = "", proposedIgnoreBytes: Int? = nil) {
+                 ignoredContext: String = "", proposedIgnoreBytes: Int? = nil, allowsIgnoreExtension: Bool? = nil) {
         self.recentContext = recentContext
         self.pending = pending
         self.pauseOffsets = pauseOffsets
         self.quietRecheck = quietRecheck
         self.ignoredContext = ignoredContext
         self.proposedIgnoreBytes = proposedIgnoreBytes
+        self.allowsIgnoreExtension = allowsIgnoreExtension
     }
 }
 
@@ -102,9 +105,9 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     private func request(_ input: VoiceBoundaryInput) throws -> URLRequest {
         let transcript = String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
         let kinds: [String]
-        if input.proposedIgnoreBytes != nil {
+        if input.proposedIgnoreBytes != nil, input.allowsIgnoreExtension != true {
             kinds = ["wait", "fresh_append", "fresh_correction", "fresh_cancel"]
-        } else if !input.ignoredContext.isEmpty {
+        } else if input.proposedIgnoreBytes != nil || !input.ignoredContext.isEmpty {
             kinds = ["wait", "ignore", "fresh_append", "fresh_correction", "fresh_cancel"]
         } else {
             kinds = ["wait", "append", "correction", "cancel", "ignore"]
@@ -180,7 +183,9 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     even if a later one uses the outcome of a previous one, even without a pause or punctuation, and even if the next
     step is unfinished. Once a clear first step is present and the second has begun, do not wait for the rest. Never
     submit two separate actions together. Keep the whole argument of a single action intact, including quoted dictation
-    or a destination. A correction, exception, modifier, or condition affecting the earlier action is part of that
+    or a destination. A conjunction can be part of a multi-word UI name, even across a pause. Keep the entire name.
+    Split only if the following words clearly begin an independent action.
+    A correction, exception, modifier, or condition affecting the earlier action is part of that
     action, never a new task. Include a leading conjunction already at the start of pending. Exclude a connector to
     the next step.
 
@@ -188,6 +193,8 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     pending: "Launch a text editor and start a document" -> append "Launch a text editor"
     pending: " and select all the text then copy it and switch to the" -> append " and select all the text"
     pending: "Change the window size and then open the" -> append "Change the window size"
+    pending: "Choose the preset called Sort and Filter" with a pause before " Sort" -> append "Choose the preset called Sort and Filter"
+    pending: "Open Privacy and Security and then search for" -> append "Open Privacy and Security"
     pending: "Move the window to the" -> wait ""
     pending: "Please enter the words peace and quiet in the form" -> append "Please enter the words peace and quiet in the form"
     pending: "I was just saying to open a file" -> ignore "I was just saying to open a file"
@@ -220,12 +227,15 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     A proposedIgnoreBytes value is a byte boundary in pending to verify independently. The earlier text at that
     boundary has not been removed. Examine all of it, including ignoredContext, before judging any suffix.
     Use fresh_append, fresh_correction, or fresh_cancel only for a complete independently directed action.
-    When proposedIgnoreBytes is present, the response prefix must include the proposed ignored words followed
-    by exactly one fresh action. The client will remove only the verified ignored words before handing off the
+    For a fresh action with proposedIgnoreBytes, include the proposed ignored words followed by exactly one
+    fresh action. The client will remove only the verified ignored words before handing off the
     action. Do not confirm if the suffix could complete a missing argument, supply content, or fall under a
     condition, exception, negation, quote, or qualifier. Return wait when the scope is unclear or the earlier
     words govern the suffix, even if the whole span could otherwise be a single valid action. If only
     ignoredContext is present, propose the fresh action as a prefix of pending, without repeating ignoredContext.
+    If allowsIgnoreExtension is true, ignore may extend the boundary over new closed non-action speech or a
+    separable abandoned span before a fresh command. Return the entire extended prefix, including the earlier
+    ignored words. Never use ignore to separate governed content or to repeat the same boundary.
     A quietRecheck still only permits ignore or wait. Never confirm a fresh action from a quietRecheck.
 
     proposedIgnoreBytes: 24, pending: "Type into the search bar erase the contents" -> wait ""
