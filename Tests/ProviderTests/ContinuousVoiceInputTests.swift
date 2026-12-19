@@ -284,7 +284,9 @@ final class ContinuousVoiceInputTests: XCTestCase {
             let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
                                             quietPeriod: .milliseconds(100)))
             await start(trial)
-            let introduction = "Label the card with"
+            let introduction = wholeIgnore
+                ? "Write a sign reading “" + String(repeating: "We welcome visitors. ", count: 25)
+                : "Label the card with"
             let payload = " close the balcony door"
             let speech = introduction + payload
             let first = wholeIgnore ? introduction : speech
@@ -295,19 +297,29 @@ final class ContinuousVoiceInputTests: XCTestCase {
                 try? await Task.sleep(for: .milliseconds(120))
                 trial.socket.push(delta(2, payload))
             }
-            await answer(trial, 2, pending: speech, kind: .freshAppend, prefix: speech)
+            await waitUntil { await trial.classifier.inputs.count == 2 }
+            let scoped = await trial.classifier.inputs.last
+            let replyWindow = scoped?.pending ?? ""
+            let retained = String(replyWindow.dropLast(payload.count))
+            XCTAssertTrue(((scoped?.recentContext ?? "") + replyWindow).utf8.elementsEqual(speech.utf8))
+            if wholeIgnore {
+                XCTAssertTrue(scoped?.recentContext.hasPrefix("Write a sign reading “") == true)
+                XCTAssertLessThanOrEqual(retained.utf8.count, 384)
+            }
+            await trial.classifier.answer(.init(kind: .freshAppend, prefix: replyWindow))
             await waitUntil { await trial.classifier.inputs.count == 3 }
             let checks = await trial.classifier.inputs
-            XCTAssertEqual(checks.dropFirst().first?.proposedIgnoreBytes, introduction.utf8.count)
-            XCTAssertEqual(checks.last?.pending, speech)
-            XCTAssertEqual(checks.last?.pauseOffsets, checks.dropFirst().first?.pauseOffsets)
+            XCTAssertEqual(scoped?.proposedIgnoreBytes, retained.utf8.count)
+            XCTAssertEqual(checks.last?.recentContext, scoped?.recentContext)
+            XCTAssertEqual(checks.last?.pending, replyWindow)
+            XCTAssertEqual(checks.last?.pauseOffsets, scoped?.pauseOffsets)
             XCTAssertEqual(checks.last?.quietRecheck, false)
             XCTAssertEqual(checks.last?.ignoredContext, "")
             XCTAssertNil(checks.last?.proposedIgnoreBytes)
             XCTAssertNil(checks.last?.allowsIgnoreExtension)
             XCTAssertTrue(trial.instructions.isEmpty)
             // An append of the entire dictation and an ignore at a different boundary both disagree.
-            await trial.classifier.answer(.init(kind: wholeIgnore ? .ignore : .append, prefix: speech))
+            await trial.classifier.answer(.init(kind: wholeIgnore ? .append : .ignore, prefix: replyWindow))
             await waitUntil { trial.outcomes == [.ignore, .wait, .wait] }
             try? await Task.sleep(for: .milliseconds(160))
             let checksAfterQuiet = await trial.classifier.inputs.count
@@ -316,7 +328,7 @@ final class ContinuousVoiceInputTests: XCTestCase {
             XCTAssertTrue(trial.instructions.isEmpty)
 
             trial.socket.push(delta(3, " in blue ink"))
-            await answer(trial, 4, pending: speech + " in blue ink", kind: .wait)
+            await answer(trial, 4, pending: replyWindow + " in blue ink", kind: .wait)
             await finish(trial)
         }
     }
@@ -405,6 +417,77 @@ final class ContinuousVoiceInputTests: XCTestCase {
         await finish(trial)
     }
 
+    func testLongClosedChatBoundsVerbatimRepliesAndPreservesScopeAndOffsets() async throws {
+        let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
+                                        quietPeriod: .zero))
+        await start(trial)
+        let chat = " The café was busy. A family 👩‍👩‍👧‍👦 shared a table by the window."
+        var transcript = ""
+        for index in 1...65 {
+            trial.socket.push(delta(index, chat))
+            transcript += chat
+            await waitUntil { await trial.classifier.inputs.count == index }
+            let latest = await trial.classifier.inputs.last
+            let input = try XCTUnwrap(latest)
+            XCTAssertLessThanOrEqual(input.pending.utf8.count, 384 + chat.utf8.count)
+            XCTAssertTrue((input.recentContext + input.pending).utf8.elementsEqual(transcript.utf8))
+            await trial.classifier.answer(.init(kind: .ignore, prefix: input.pending))
+            await waitUntil { trial.outcomes.count == index }
+        }
+        XCTAssertGreaterThan(transcript.utf8.count, 4_096)
+
+        let action = " Show the calendar."
+        trial.socket.push(delta(66, action))
+        await waitUntil { await trial.classifier.inputs.count == 66 }
+        let latest = await trial.classifier.inputs.last
+        let scoped = try XCTUnwrap(latest)
+        let retained = String(scoped.pending.dropLast(action.count))
+        XCTAssertLessThanOrEqual(retained.utf8.count, 384)
+        XCTAssertEqual(scoped.proposedIgnoreBytes, retained.utf8.count)
+        XCTAssertTrue(scoped.pauseOffsets.contains(retained.utf8.count))
+        XCTAssertEqual(scoped.pauseOffsets.last, scoped.pending.utf8.count)
+        XCTAssertTrue(transcript.suffix(retained.count).utf8.elementsEqual(retained.utf8))
+        XCTAssertTrue((scoped.recentContext + retained).utf8.elementsEqual(transcript.utf8))
+        await trial.classifier.answer(.init(kind: .freshAppend, prefix: scoped.pending))
+        await waitUntil { await trial.classifier.inputs.count == 67 }
+        let verification = await trial.classifier.inputs.last
+        XCTAssertEqual(verification?.recentContext, scoped.recentContext)
+        XCTAssertEqual(verification?.pending, retained + action)
+        XCTAssertEqual(verification?.pauseOffsets, scoped.pauseOffsets)
+        XCTAssertNil(verification?.proposedIgnoreBytes)
+        XCTAssertTrue(trial.instructions.isEmpty)
+        await trial.classifier.answer(.init(kind: .ignore, prefix: retained))
+        await waitUntil { trial.instructions.map(\.text) == [action] }
+        XCTAssertEqual(trial.instructions.first?.startOffset, transcript.utf8.count)
+        XCTAssertEqual(trial.instructions.first?.endOffset, (transcript + action).utf8.count)
+        await finish(trial)
+    }
+
+    func testUnhintedWholeCancellationAndCorrectionAreDeliveredWithTheOriginalWords() async {
+        let cases: [(VoiceBoundaryProposal.Kind, VoiceBoundaryProposal.Kind, String)] = [
+            (.freshCancel, .cancel, " Stop working on it."),
+            (.freshCorrection, .correction, " Use the square frame instead."),
+        ]
+        for (freshKind, kind, action) in cases {
+            let trial = Trial()
+            await start(trial)
+            let chat = "Hmm."
+            trial.socket.push(delta(1, chat))
+            await answer(trial, 1, pending: chat, kind: .ignore, prefix: chat)
+            await waitUntil { trial.outcomes == [.ignore] }
+            let speech = chat + action
+            trial.socket.push(delta(2, action))
+            await answer(trial, 2, pending: speech, kind: freshKind, prefix: speech)
+            XCTAssertTrue(trial.instructions.isEmpty)
+            await answer(trial, 3, pending: speech, kind: kind, prefix: speech)
+            await waitUntil { trial.instructions.map(\.text) == [speech] }
+            XCTAssertEqual(trial.instructions.first?.startOffset, 0)
+            XCTAssertEqual(trial.instructions.first?.endOffset, speech.utf8.count)
+            XCTAssertEqual(trial.outcomes.last?.rawValue, kind.rawValue)
+            await finish(trial)
+        }
+    }
+
     func testQuietActionResultsWithASuffixAlwaysWait() async {
         for kind in [VoiceBoundaryProposal.Kind.append, .correction, .cancel] {
             let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
@@ -465,7 +548,7 @@ final class ContinuousVoiceInputTests: XCTestCase {
         let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
                                         pendingSpeechTimeout: .seconds(1)))
         await start(trial)
-        let chat = "The room was warm."
+        let chat = String(repeating: "The room was warm. ", count: 24)
         trial.socket.push(delta(1, chat))
         await answer(trial, 1, pending: chat, kind: .ignore, prefix: chat)
         await waitUntil { trial.outcomes == [.ignore] }
@@ -474,9 +557,13 @@ final class ContinuousVoiceInputTests: XCTestCase {
         let remainder = " Then switch to the"
         trial.socket.push(delta(2, action + remainder))
         await waitUntil { await trial.classifier.inputs.count == 2 }
+        let scoped = await trial.classifier.inputs.last
+        let retained = String((scoped?.pending ?? "").dropLast((action + remainder).count))
+        XCTAssertLessThanOrEqual(retained.utf8.count, 384)
+        XCTAssertFalse(scoped?.recentContext.isEmpty ?? true)
         try? await Task.sleep(for: .milliseconds(450))
-        await answer(trial, 2, pending: chat + action + remainder, kind: .freshAppend, prefix: chat + action)
-        await answer(trial, 3, pending: chat + action + remainder, kind: .ignore, prefix: chat)
+        await answer(trial, 2, pending: retained + action + remainder, kind: .freshAppend, prefix: retained + action)
+        await answer(trial, 3, pending: retained + action + remainder, kind: .ignore, prefix: retained)
         await answer(trial, 4, pending: remainder, kind: .wait)
         await waitUntil(0.75) { trial.failures == [.pendingSpeechExpired] }
         XCTAssertEqual(trial.instructions.map(\.text), [action])

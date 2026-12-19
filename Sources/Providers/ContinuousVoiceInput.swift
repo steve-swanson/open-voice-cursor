@@ -5,8 +5,9 @@ import Foundation
 /// On Stop or Takeover, invalidate the action gate and call `abort()` synchronously. Await `teardown()`
 /// before opening a fresh instance under new consent. An ended session never resumes or replays its buffer.
 /// There is no client-side listening deadline. Provider closure, exhausted classification attempts, and the
-/// 16 KiB limit on pending and retained ignored speech end the session. Unresolved words expire after
-/// 20 seconds by default. Speech classified as closed can stay in the buffer for scope without an expiry.
+/// 16 KiB combined limit on pending and archived ignored speech end the session. Unresolved words expire
+/// after 20 seconds by default. Closed speech can stay for scope without an expiry. Only its last 384 UTF-8
+/// bytes can remain in the verbatim reply window. Earlier bytes accompany classification as context.
 @MainActor
 package final class ContinuousVoiceInput {
     package struct Instruction: Sendable, Equatable {
@@ -105,7 +106,9 @@ package final class ContinuousVoiceInput {
 
     private var pending = ""
     private var recentContext = ""
-    /// Closed speech stays verbatim at the front of pending for scope checks when more words arrive.
+    /// Closed speech before the reply window stays visible to both checks until an action consumes it.
+    private var archivedClosedSpeech = ""
+    /// The exact tail of closed speech at the front of pending.
     private var closedIgnoreBytes: Int?
     /// A partial ignore is only a proposal until a check confirms a separate action.
     private var proposedIgnoreBytes: Int?
@@ -190,6 +193,7 @@ package final class ContinuousVoiceInput {
         state = .ended
         pending = ""
         recentContext = ""
+        archivedClosedSpeech = ""
         closedIgnoreBytes = nil
         proposedIgnoreBytes = nil
         recoveryCheck = nil
@@ -249,9 +253,11 @@ package final class ContinuousVoiceInput {
             ready = true
             observe(.ready(at))
         case .transcript(let sequence, let delta, let at):
-            // Bound the combined retained ignored speech and pending speech without truncating either.
+            // Archiving closed speech limits the reply, while these bytes still count toward the input cap.
             let bytes = delta.utf8.count
-            guard bytes <= 16_384 - (endOffset - consumed) else { return fail(.transcriptLimit) }
+            guard bytes <= 16_384 - archivedClosedSpeech.utf8.count - (endOffset - consumed) else {
+                return fail(.transcriptLimit)
+            }
             // A gap in transcript delivery is only a hint. Record it before adding the new text,
             // so the classifier can distinguish the two sides without changing a verbatim prefix.
             if isQuiet(at: at) { rememberPause() }
@@ -362,7 +368,8 @@ package final class ContinuousVoiceInput {
             }
             if isQuiet(at: at) { rememberPause() }
             let allowsIgnoreExtension = closedIgnoreBytes != nil && proposedIgnoreBytes == nil
-            check = Check(input: VoiceBoundaryInput(recentContext: recentContext, pending: pending,
+            check = Check(input: VoiceBoundaryInput(recentContext: recentContext + archivedClosedSpeech,
+                                                    pending: pending,
                                                     pauseOffsets: pauses.map { $0 - consumed },
                                                     quietRecheck: quietRecheck,
                                                     proposedIgnoreBytes: proposedIgnoreBytes ?? closedIgnoreBytes,
@@ -461,10 +468,7 @@ package final class ContinuousVoiceInput {
                 proposedIgnoreBytes = prefixBytes
                 firstUnchecked = at.advanced(by: .zero - timing.fallbackDelay)
             } else {
-                // The span is idle until new words arrive. Retain its bytes to require full scope confirmation.
-                closedIgnoreBytes = prefixBytes
-                pendingWords.removeAll { $0.endOffset <= consumed + prefixBytes }
-                updateExpiry()
+                closeIgnoredSpeech(prefix, bytes: prefixBytes)
             }
             return record(.ignore, check: check, at: at)
         }
@@ -492,6 +496,35 @@ package final class ContinuousVoiceInput {
         commit(kind, prefix: prefix, end: end, text: prefix, start: consumed, check: check, at: at)
     }
 
+    private func closeIgnoredSpeech(_ prefix: String, bytes: Int) {
+        let closedThrough = consumed + bytes
+        let replyLimit = 384
+        if bytes > replyLimit {
+            var split = prefix.endIndex
+            var suffixBytes = 0
+            while split > prefix.startIndex {
+                let previous = prefix.index(before: split)
+                let characterBytes = prefix[previous..<split].utf8.count
+                guard suffixBytes + characterBytes <= replyLimit else { break }
+                suffixBytes += characterBytes
+                split = previous
+            }
+            // Prefer a word break within the bounded, character-aligned suffix. Keep all preceding text as scope.
+            if let space = prefix[split...].firstIndex(where: \.isWhitespace), Self.hasWords(prefix[space...].utf8) {
+                split = space
+            }
+            guard Self.hasWords(prefix[split...].utf8) else { return fail(.transcriptLimit) }
+            let olderSpeech = prefix[..<split]
+            archivedClosedSpeech.append(contentsOf: olderSpeech)
+            pending = String(pending.dropFirst(olderSpeech.count))
+            consumed += olderSpeech.utf8.count
+            pauses.removeAll { $0 <= consumed }
+        }
+        closedIgnoreBytes = closedThrough - consumed
+        pendingWords.removeAll { $0.endOffset <= closedThrough }
+        updateExpiry()
+    }
+
     private func verify(_ proposal: VoiceBoundaryProposal?, recovery: Recovery, check: Check,
                         at: ContinuousClock.Instant) {
         guard endOffset == check.endOffset, pending.utf8.elementsEqual(check.input.pending.utf8) else {
@@ -500,6 +533,14 @@ package final class ContinuousVoiceInput {
         }
         guard let proposal else { return retry(.failed, check: check, at: at) }
         classifierFailures = 0
+        if archivedClosedSpeech.isEmpty, proposal.kind == recovery.kind,
+           proposal.kind == .cancel || proposal.kind == .correction,
+           proposal.prefix.utf8.elementsEqual(check.input.pending.utf8),
+           proposal.prefix.utf8.elementsEqual(recovery.prefix.utf8) {
+            // Both checks agree on the action, and the ordinary check explicitly authorizes all original words.
+            return commit(recovery.kind, prefix: recovery.prefix, end: recovery.end, text: recovery.prefix,
+                          start: consumed, check: check, at: at)
+        }
         guard proposal.kind == .ignore, proposal.prefix.utf8.elementsEqual(recovery.ignoredPrefix.utf8) else {
             // A disagreement leaves the full speech pending until new input or expiry.
             quietCheckedOffset = check.endOffset
@@ -520,7 +561,8 @@ package final class ContinuousVoiceInput {
         // Words left from a partially consumed delta keep their original arrival time.
         pendingWords.removeAll { $0.endOffset <= consumed }
         updateExpiry()
-        recentContext = Self.contextTail(recentContext + prefix)
+        recentContext = Self.contextTail(recentContext + archivedClosedSpeech + prefix)
+        archivedClosedSpeech = ""
         if Self.hasWords(pending), firstUnchecked == nil { firstUnchecked = at.advanced(by: .zero - timing.fallbackDelay) }
         let instruction = Instruction(text: text, startOffset: start, endOffset: consumed, at: at)
         switch kind {
