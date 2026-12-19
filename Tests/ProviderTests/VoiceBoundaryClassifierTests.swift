@@ -42,6 +42,42 @@ final class VoiceBoundaryClassifierTests: XCTestCase {
         XCTAssertFalse(rawBody.contains("input_image"))
     }
 
+    func testAssembledRequestDefinesOneActionWithVerbatimBoundaryExamples() async throws {
+        let transport = FakeTransport(json: #"""
+        {"status":"completed","output":[{"type":"message","content":[
+          {"type":"output_text","text":"{\"kind\":\"wait\",\"prefix\":\"\"}"}]}]}
+        """#)
+        let classifier = try OpenAIVoiceBoundaryClassifier(apiKey: fakeKey, transport: transport)
+        _ = try await classifier.classify(.init(recentContext: "", pending: "Fixture"))
+
+        let prompt = try XCTUnwrap(jsonBody(transport.requests.first)["instructions"] as? String)
+        let guidance = prompt.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        for rule in [
+            "The unit is ONE action.",
+            "even if a later one uses the outcome of a previous one",
+            "even without a pause or punctuation",
+            "Once a clear first step is present and the second has begun, do not wait for the rest.",
+            "Keep the whole argument of a single action intact, including quoted dictation or a destination.",
+            "A correction, exception, modifier, or condition affecting the earlier action is part of that action",
+            "Include a leading conjunction already at the start of pending. Exclude a connector to the next step.",
+        ] {
+            XCTAssertTrue(guidance.contains(rule), rule)
+        }
+
+        for example in [
+            #"pending: "Launch a text editor and start a document" -> append "Launch a text editor""#,
+            #"pending: " and select all the text then copy it and switch to the" -> append " and select all the text""#,
+            #"pending: "Change the window size and then open the" -> append "Change the window size""#,
+            #"pending: "Move the window to the" -> wait """#,
+            #"pending: "Please enter the words peace and quiet in the form" -> append "Please enter the words peace and quiet in the form""#,
+            #"pending: "I was just saying to open a file" -> ignore "I was just saying to open a file""#,
+            #"pending: "Switch to the folder unless" -> wait """#,
+            #"pending: "Launch the app, actually, cancel that" -> ignore "Launch the app, actually, cancel that""#,
+        ] {
+            XCTAssertTrue(prompt.contains(example), example)
+        }
+    }
+
     func testRejectsIncompleteRefusedAndAmbiguousOutput() async throws {
         let cases = [
             #"{"status":"incomplete","output":[]}"#,

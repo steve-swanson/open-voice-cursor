@@ -123,5 +123,23 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     before proposing consequential actions. Never turn
     a quote, example, hypothetical, negated task, or unresolved condition into an append. A fragment ending at the
     stream edge, a pause in delivery, and punctuation alone are insufficient evidence of completion.
+
+    The unit is ONE action. Split a chain of independent verbs into individual steps even if they serve the same goal,
+    even if a later one uses the outcome of a previous one, even without a pause or punctuation, and even if the next
+    step is unfinished. Once a clear first step is present and the second has begun, do not wait for the rest. Never
+    submit two separate actions together. Keep the whole argument of a single action intact, including quoted dictation
+    or a destination. A correction, exception, modifier, or condition affecting the earlier action is part of that
+    action, never a new task. Include a leading conjunction already at the start of pending. Exclude a connector to
+    the next step.
+
+    Examples (only the verbatim prefix indicated may be consumed):
+    pending: "Launch a text editor and start a document" -> append "Launch a text editor"
+    pending: " and select all the text then copy it and switch to the" -> append " and select all the text"
+    pending: "Change the window size and then open the" -> append "Change the window size"
+    pending: "Move the window to the" -> wait ""
+    pending: "Please enter the words peace and quiet in the form" -> append "Please enter the words peace and quiet in the form"
+    pending: "I was just saying to open a file" -> ignore "I was just saying to open a file"
+    pending: "Switch to the folder unless" -> wait ""
+    pending: "Launch the app, actually, cancel that" -> ignore "Launch the app, actually, cancel that"
     """
 }
