@@ -67,6 +67,7 @@ struct HUDPresentation: Equatable {
         microphoneRefused: Bool,
         voiceAvailable: Bool = true,
         voiceActivity: AppModel.VoiceActivity = .idle,
+        continuousTalk: Bool = false,
         isRecording: Bool,
         notice: String?,
         talkHint: String?,
@@ -105,6 +106,8 @@ struct HUDPresentation: Equatable {
         let activity: HUDActivityKind
         if starting {
             activity = .loadingDots(tone: .accent)
+        } else if continuousTalk && talking {
+            activity = .voiceBars(listening: true, holding: false)
         } else if hud.phase == .blocked {
             activity = .loadingDots(tone: .warning)
         } else if hud.phase == .planning || hud.phase == .checking || activeVoice == .transcribing {
@@ -116,6 +119,8 @@ struct HUDPresentation: Equatable {
         let bubble: HUDBubbleContent?
         if typing {
             bubble = nil
+        } else if continuousTalk && talkPending {
+            bubble = .status(label: "Connecting GPT-Live", detail: "Waiting for microphone access and the connection…", tone: .accent, action: nil)
         } else {
             bubble = resolveBubble(
                 hud: hud,
@@ -203,6 +208,7 @@ struct HUDPresentation: Equatable {
         let extraNotice = notice.flatMap { value in
             value == hud.detail ? nil : value
         }
+        let terminalDetail = [hud.detail, extraNotice].compactMap { $0 }.joined(separator: " ")
 
         if activeVoice == .speaking {
             if let hovered {
@@ -239,7 +245,7 @@ struct HUDPresentation: Equatable {
         case .paused:
             return .status(
                 label: "Paused",
-                detail: hud.detail ?? extraNotice,
+                detail: terminalDetail.isEmpty ? nil : terminalDetail,
                 tone: .warning,
                 action: canContinue ? .continueTask : nil
             )
@@ -247,7 +253,7 @@ struct HUDPresentation: Equatable {
         case .asking:
             return .status(
                 label: "Question",
-                detail: hud.detail ?? extraNotice,
+                detail: terminalDetail.isEmpty ? nil : terminalDetail,
                 tone: .warning,
                 action: isLive ? .answer : nil
             )
@@ -255,7 +261,7 @@ struct HUDPresentation: Equatable {
         case .failed:
             return .status(
                 label: "Failed",
-                detail: hud.detail ?? notice,
+                detail: terminalDetail.isEmpty ? nil : terminalDetail,
                 tone: .danger,
                 action: isLive ? (canContinue ? .continueTask : nil) : .openSettings
             )
@@ -263,19 +269,19 @@ struct HUDPresentation: Equatable {
         case .unverified:
             return .status(
                 label: "Not Verified",
-                detail: hud.detail ?? extraNotice,
+                detail: terminalDetail.isEmpty ? nil : terminalDetail,
                 tone: .warning,
                 action: canContinue ? .continueTask : nil
             )
 
         case .noAction:
-            return .status(label: "No Action", detail: hud.detail ?? extraNotice, tone: .neutral, action: nil)
+            return .status(label: "No Action", detail: terminalDetail.isEmpty ? nil : terminalDetail, tone: .neutral, action: nil)
 
         case .stopped:
             if let hovered {
                 return .hint(controlHint(hovered, hud: hud, talking: talking, holding: holding, talkPending: talkPending, voiceAvailable: voiceAvailable, talkKeyName: talkKeyName))
             }
-            return .status(label: "Stopped", detail: hud.detail ?? extraNotice ?? talkHint, tone: .neutral, action: nil)
+            return .status(label: "Stopped", detail: terminalDetail.isEmpty ? talkHint : terminalDetail, tone: .neutral, action: nil)
 
         case .done:
             if let hovered {

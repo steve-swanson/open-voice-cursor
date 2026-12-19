@@ -12,6 +12,7 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
     let gate: LiveGate
     private let lock = NSLock()
     private var hearing = true
+    private var continuousArmed = false
     private var stopReason = Rejection.cancelled
     private var onTalk: (@Sendable (TalkGesture) -> Void)?
     private let main: @Sendable (@escaping @MainActor (LiveBrain) -> Void) -> Void
@@ -23,6 +24,7 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
 
     /// Off once the session ends: nothing hands-free hears then can act any more. The talk key has its own microphone.
     func setHearing(_ on: Bool) { lock.withLock { hearing = on } }
+    func setContinuousArmed(_ on: Bool) { lock.withLock { continuousArmed = on } }
 
     var lastStop: Rejection { lock.withLock { stopReason } }
     func note(_ reason: Rejection) { lock.withLock { stopReason = reason } }
@@ -73,7 +75,7 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
 
     private func hold(byKey: Bool, _ move: () -> Int?) -> Int? {
         let held = lock.withLock { () -> Int? in
-            guard byKey || hearing, let next = move() else { return nil }
+            guard !continuousArmed, byKey || hearing, let next = move() else { return nil }
             return next
         }
         guard let next = held else { return nil }
@@ -107,6 +109,9 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
     private let screen: LiveScreen
     private let takeover: Takeover?
     private let makeVoice: MakeVoice
+    private let makeContinuousVoice: MakeContinuousVoice
+    private let mayUseMicrophone: @Sendable () -> Bool
+    private let onContinuousLevel: @MainActor (Double) -> Void
     private let supportsVoice: Bool
     /// Hands-free.
     private var voice: VoiceInput?
@@ -120,8 +125,19 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
     private var closed = false
     /// Typed words that are still waiting for the keyboard to be back with the user's app.
     private var sending = 0
+    private struct ContinuousTalk {
+        let request: Int
+        let session: IncrementalSession
+        let onStatus: @MainActor (ContinuousTalkStatus) -> Void
+        var input: ContinuousVoiceInput?
+        var monitor: Task<Void, Never>?
+    }
+    private var continuousTalk: ContinuousTalk?
 
     typealias MakeVoice = @MainActor (any SpeechTarget, String, @escaping @Sendable (VoiceStatus) -> Void) -> VoiceInput
+    typealias MakeContinuousVoice = @MainActor (
+        String, Bool, @escaping @MainActor (ContinuousVoiceInput.Event) -> Void
+    ) throws -> ContinuousVoiceInput
 
     static func make(config: ProviderConfig, recording: RecordingSwitch = RecordingSwitch(),
                      talkKey: TalkKeySetting = TalkKeySetting(), capsule: LiveCapsule? = nil,
@@ -142,8 +158,12 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
         } else {
             connect = nil
         }
+        let observer = WeakRun()
         let brain = LiveBrain(options: LiveOptions(config: config), key: key, frames: screen, desktop: SystemDesktop(capsule: capsule),
-                              sink: sink, gate: gate, log: log, onEvent: callbacks.onEvent,
+                              sink: sink, gate: gate, log: log, onEvent: { event in
+            callbacks.onEvent(event)
+            observer.run?.reconcileContinuousVoice()
+        },
                               connect: connect, recorder: recorder)
         let box = WeakBrain(brain)
         let bridge = LiveBridge(gate: brain.gate) { work in
@@ -161,9 +181,12 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
         }
         let onLevel = callbacks.onAudioLevel
         let run = LiveBrainRun(brain: brain, bridge: bridge, screen: screen, takeover: takeover,
-                               supportsVoice: config.provider.supportsVoice) { target, key, status in
+                               supportsVoice: config.provider.supportsVoice,
+                               mayUseMicrophone: { Permissions.mayUseMicrophone },
+                               onContinuousLevel: { onLevel($0) }) { target, key, status in
             VoiceInput(target: target, apiKey: key, options: SpeechHints.options(), onStatus: status, onLevel: onLevel)
         }
+        observer.run = run
         if config.provider.supportsVoice {
             run.listenToTalkKey(apiKey: key, log: log, mayListen: { Permissions.mayUseMicrophone }, notify: callbacks.onTalkKey)
         } else {
@@ -198,16 +221,28 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
         weak var brain: LiveBrain?
         init(_ brain: LiveBrain) { self.brain = brain }
     }
+    @MainActor private final class WeakRun {
+        weak var run: LiveBrainRun?
+    }
 
     /// Tests pass a voice without a microphone or network.
     init(brain: LiveBrain, bridge: LiveBridge, screen: LiveScreen, takeover: Takeover?, supportsVoice: Bool = true,
+         mayUseMicrophone: @escaping @Sendable () -> Bool = { true },
+         onContinuousLevel: @escaping @MainActor (Double) -> Void = { _ in },
+         makeContinuousVoice: @escaping MakeContinuousVoice = { try ContinuousVoiceInput(apiKey: $0, decisions: $1, observe: $2) },
          makeVoice: @escaping MakeVoice = { VoiceInput(target: $0, apiKey: $1, onStatus: $2) }) {
         (self.brain, self.bridge, self.screen, self.takeover, self.supportsVoice) = (brain, bridge, screen, takeover, supportsVoice)
         self.makeVoice = makeVoice
+        self.makeContinuousVoice = makeContinuousVoice
+        self.mayUseMicrophone = mayUseMicrophone
+        self.onContinuousLevel = onContinuousLevel
     }
+
+    var inputTicket: Int? { brain.gate.ticket }
 
     func submit(_ text: String, sentAt: Double = nowMs()) {
         guard !closed else { return }
+        endContinuousVoice(reason: .typing)
         // Talk stays as the user left it. What was said before is void by its ticket, also when its end arrives later.
         // Old actions stop here, and a stop or takeover from now on also drops these words.
         let ticket = brain.holdForTyping()
@@ -231,9 +266,15 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
         }
     }
 
-    func stop() { end(.cancelled) }
+    func stop() {
+        endContinuousVoice()
+        end(.cancelled)
+    }
     func openConnection() { if !closed { brain.openConnection() } }
-    func pauseForTyping() { if brain.isTaskOpen { end(.typing) } }
+    func pauseForTyping() {
+        endContinuousVoice(reason: .typing)
+        if brain.isTaskOpen { end(.typing) }
+    }
     /// Words just sent go on with the paused task themselves.
     func continueTask() { if !closed, sending == 0 { brain.continueTask() } }
 
@@ -275,9 +316,138 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
         }
     }
 
+    func startContinuousVoice(apiKey: String, decisions: Bool, authorize: @escaping @MainActor () async -> Bool,
+                              onStatus: @escaping @MainActor (ContinuousTalkStatus) -> Void) async {
+        guard supportsVoice, !closed else {
+            onStatus(.ended("GPT-Live is unavailable for this session."))
+            return
+        }
+        stopVoice()
+        let request = voiceRequest
+        let ticket = brain.gate.ticket
+        bridge.setContinuousArmed(true)
+        hold?.reserveHandsFree(request)
+        guard let session = brain.beginIncremental(from: ticket) else {
+            bridge.setContinuousArmed(false)
+            hold?.handsFreeEnded(request)
+            onStatus(.ended("GPT-Live needs an idle session and an active takeover listener. Move the mouse or press a key, then try Talk again."))
+            return
+        }
+        continuousTalk = ContinuousTalk(request: request, session: session, onStatus: onStatus)
+        // A revoked token can have no terminal task event, for example during startup or while classifying.
+        continuousTalk?.monitor = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard !Task.isCancelled, let self, self.continuousTalk?.request == request else { return }
+                self.reconcileContinuousVoice()
+            }
+        }
+        await withTaskCancellationHandler {
+            guard await authorize() else {
+                if continuousTalk?.request == request {
+                    endContinuousVoice(notice: "Microphone access is off. You can still type a task.")
+                }
+                return
+            }
+            guard canStartContinuousVoice(request) else { return }
+            await hold?.retireForHandsFree()
+            await closing?.value
+            guard canStartContinuousVoice(request) else { return }
+            guard mayUseMicrophone() else {
+                return endContinuousVoice(notice: "Microphone access is off. You can still type a task.")
+            }
+            do {
+                let input = try makeContinuousVoice(apiKey, decisions) { [weak self] event in
+                    self?.receiveContinuous(event, request: request)
+                }
+                continuousTalk?.input = input
+                input.start()
+            } catch {
+                endContinuousVoice(notice: "GPT-Live could not connect. Choose Talk to try again, or type a task.")
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor in
+                guard self?.continuousTalk?.request == request else { return }
+                self?.endContinuousVoice(notice: "GPT-Live stopped.")
+            }
+        }
+    }
+
+    private func canStartContinuousVoice(_ request: Int) -> Bool {
+        guard continuousTalk?.request == request else { return false }
+        if Task.isCancelled { endContinuousVoice(notice: "GPT-Live stopped.") }
+        reconcileContinuousVoice()
+        return continuousTalk?.request == request
+    }
+
+    private func reconcileContinuousVoice() {
+        guard let talk = continuousTalk else { return }
+        if !brain.gate.isCurrent(talk.session) {
+            endContinuousVoice(notice: "GPT-Live ended. Pending speech was dropped.")
+        } else if talk.input != nil, !mayUseMicrophone() {
+            endContinuousVoice(notice: "Microphone access was turned off. GPT-Live ended.")
+        }
+    }
+
+    private func receiveContinuous(_ event: ContinuousVoiceInput.Event, request: Int) {
+        reconcileContinuousVoice()
+        guard let talk = continuousTalk, talk.request == request else { return }
+        let instruction: IncrementalInstruction
+        switch event {
+        case .ready: return talk.onStatus(.ready)
+        case .level(let level): return onContinuousLevel(level)
+        case .metric: return
+        case .append(let words): instruction = .append(words.text)
+        case .correction(let words): instruction = .correct(words.text)
+        case .cancel:
+            return endContinuousVoice(reason: .cancelledByUser, notice: "GPT-Live stopped by voice.")
+        case .failed(let failure):
+            return endContinuousVoice(notice: Self.continuousFailure(failure))
+        }
+        if !brain.receiveIncremental(instruction, session: talk.session) {
+            endContinuousVoice(notice: "GPT-Live ended. Pending speech was dropped.")
+        }
+    }
+
+    private static func continuousFailure(_ failure: ContinuousVoiceInput.Failure) -> String {
+        switch failure {
+        case .pendingSpeechExpired: return "GPT-Live stopped. The oldest pending words were unclassified for 20 seconds."
+        case .transcriptLimit: return "GPT-Live stopped because the transcript reached its limit."
+        case .classifierUnavailable: return "GPT-Live could not check instruction boundaries. Choose Talk to try again."
+        case .microphone, .audioEnded: return "The microphone stopped. GPT-Live ended."
+        case .handshakeTimeout: return "GPT-Live did not connect in time. Choose Talk to try again."
+        case .providerError: return "OpenAI refused or ended GPT-Live. Check access to GPT-Live 1.2 before trying again."
+        case .disconnected: return "GPT-Live lost its connection. Choose Talk to try again."
+        case .invalidPCM, .invalidTranscript: return "GPT-Live stopped after receiving invalid audio or transcript data."
+        }
+    }
+
+    private func endContinuousVoice(reason: Rejection = .cancelled, notice: String? = nil) {
+        guard let talk = continuousTalk else { return }
+        continuousTalk = nil
+        talk.monitor?.cancel()
+        if reason == .cancelledByUser {
+            brain.receiveIncremental(.cancel, session: talk.session)
+        } else if let ticket = brain.gate.revokeIncremental(talk.session) {
+            brain.stopTask(reason, advance: false, ticket: ticket)
+        }
+        talk.input?.abort()
+        bridge.setContinuousArmed(false)
+        let earlier = closing, hold = hold
+        closing = Task {
+            await earlier?.value
+            await talk.input?.teardown()
+            hold?.handsFreeEnded(talk.request)
+        }
+        if let notice { talk.onStatus(.ended(notice)) }
+    }
+
     /// Turning hands-free off closes its microphone at once. A sentence said before, also one still being said then, is
     /// delivered as usual, so the task it changes does not wait for it in vain; nothing said afterwards is heard.
-    func stopVoice() { closeVoice(finishing: true) }
+    func stopVoice() {
+        if continuousTalk != nil { endContinuousVoice() }
+        else { closeVoice(finishing: true) }
+    }
 
     /// `finishing: false`: nothing said counts from here on, and every microphone closes right after, also one that
     /// is still delivering.
@@ -305,6 +475,7 @@ final class LiveBridge: TakeoverTarget, SpeechTarget, @unchecked Sendable {
     func shutdown() async {
         guard !closed else { return }
         closed = true
+        endContinuousVoice()
         brain.shutdown()
         takeover?.stop()
         closeVoice()

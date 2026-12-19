@@ -15,6 +15,9 @@ import SkySteerCore
     var holdVoice = false
     var heldVoices: [CheckedContinuation<Void, Never>] = []
     var voiceError: Error?
+    var continuousDecisions: [Bool] = []
+    var continuousStatuses: [@MainActor (ContinuousTalkStatus) -> Void] = []
+    var inputTicket: Int?
 
     func submit(_ text: String, sentAt: Double) { submits.append(text) }
     var pauses = 0, continues = 0
@@ -30,6 +33,12 @@ import SkySteerCore
         if let voiceError { throw voiceError }
     }
     func stopVoice() { voiceStops += 1 }
+    func startContinuousVoice(apiKey: String, decisions: Bool, authorize: @escaping @MainActor () async -> Bool,
+                              onStatus: @escaping @MainActor (ContinuousTalkStatus) -> Void) async {
+        continuousDecisions.append(decisions)
+        continuousStatuses.append(onStatus)
+        if !(await authorize()) { onStatus(.ended("Microphone access is off. You can still type a task.")) }
+    }
     func shutdown() async { shutdowns += 1 }
 }
 

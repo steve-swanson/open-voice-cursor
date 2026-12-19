@@ -61,15 +61,22 @@ final class HoldToTalk: @unchecked Sendable {
     /// Called on the thread of the input monitor. Nothing is sent to the Mac from here on, however long the microphone
     /// and the connection take. Whether the microphone is allowed is looked up later, as that can wait for macOS.
     func take(_ gesture: TalkGesture) {
-        let ticket = gesture == .pressed && !isHandsFree ? speech.hold() : nil
+        let ticket = lock.withLock { gesture == .pressed && handsFree == nil ? speech.hold() : nil }
         queue.continuation.yield(.gesture(gesture, at: nowMs(), ticket: ticket))
     }
 
     /// From here on the key opens nothing. Returns once the microphone it had is closed, in order with every press
     /// before. A sentence let go of is still delivered.
     func handOver(to request: Int) async {
-        // Hand-overs may run in either order, and an older request never replaces a newer one.
+        reserveHandsFree(request)
+        await retireForHandsFree()
+    }
+
+    func reserveHandsFree(_ request: Int) {
         lock.withLock { if handsFree.map({ request > $0 }) ?? true { handsFree = request } }
+    }
+
+    func retireForHandsFree() async {
         await withCheckedContinuation { done in
             if case .enqueued = queue.continuation.yield(.handOver(done)) { return }
             done.resume()

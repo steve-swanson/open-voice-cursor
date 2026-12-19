@@ -59,6 +59,9 @@ enum Permission: String, CaseIterable, Identifiable {
     func continueTask()
     /// Replaces any earlier voice. Throws when it was closed or replaced before the microphone opened.
     func startVoice(apiKey: String, onStatus: @escaping @Sendable (VoiceStatus) -> Void) async throws
+    func startContinuousVoice(apiKey: String, decisions: Bool, authorize: @escaping @MainActor () async -> Bool,
+                              onStatus: @escaping @MainActor (ContinuousTalkStatus) -> Void) async
+    var inputTicket: Int? { get }
     /// Takes effect before it returns, so a later start is never closed by an earlier stop.
     func stopVoice()
     /// Stops the task and releases capture, input monitoring, audio and network.
@@ -97,6 +100,11 @@ enum HandsFreeSpeechMode: String, CaseIterable {
     case live = "gpt-live-1.2"
     case liveWithDecisions = "gpt-live-1.2-with-decisions"
 
+    var isContinuous: Bool { self != .transcribe }
+    var warning: String {
+        "GPT-Live can take real actions while you’re still speaking. Incorrect actions can’t be recalled. While Talk is on, audio streams continuously to GPT-Live at OpenAI. The Responses boundary model and optional Decisions can add cost."
+    }
+
     var title: String {
         switch self {
         case .transcribe: return "GPT-Transcribe (Standard)"
@@ -104,6 +112,11 @@ enum HandsFreeSpeechMode: String, CaseIterable {
         case .liveWithDecisions: return "GPT-Live 1.2 with Decisions"
         }
     }
+}
+
+enum ContinuousTalkStatus: Equatable {
+    case ready
+    case ended(String)
 }
 
 /// Everything the app touches outside its own windows. Tests swap in a fake.

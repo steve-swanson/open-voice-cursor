@@ -94,6 +94,7 @@ import XCTest
             model.setHandsFreeSpeechMode(mode)
             try draw(model, "speech-\(mode.rawValue)", speechExpanded: true)
         }
+        try draw(model, "live-start-warning")
         try draw(model, "speech-all-expanded", expanded: true)
         await model.startExecute()
         try draw(model, "speech-running", speechExpanded: true)

@@ -33,7 +33,7 @@ struct ConnectView: View {
                 .padding(.bottom, Theme.wide)
             }
             .scrollBounceBehavior(.basedOnSize)
-            .frame(maxHeight: 500)
+            .frame(maxHeight: showsSpeechWarning ? 430 : 500)
             .fixedSize(horizontal: false, vertical: true)
             footer
         }
@@ -263,12 +263,20 @@ struct ConnectView: View {
 
     // MARK: Start
 
+    private var showsSpeechWarning: Bool {
+        model.handsFreeSpeechMode?.isContinuous == true && !choosingHandsFreeSpeech && !model.hasLive
+    }
+
     /// What the user agrees to stands right above the button that starts it, in every state of setup.
     private var footer: some View {
         VStack(alignment: .leading, spacing: Theme.large) {
             Text(footerDisclosure)
                 .font(Theme.body).foregroundStyle(Theme.textSecondary).lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
+            if showsSpeechWarning, let speech = model.handsFreeSpeechMode {
+                Text(speech.warning).font(Theme.caption).foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let notice = model.notice {
                 Label(notice, systemImage: "info.circle.fill").font(Theme.body).foregroundStyle(Theme.warning)
                     .fixedSize(horizontal: false, vertical: true)
@@ -329,8 +337,8 @@ struct PreferencesCard: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Hands-Free Speech").font(Theme.heading)
                         Text(speechMode.title).font(Theme.caption).foregroundStyle(Theme.textSecondary)
-                        if speechMode != .transcribe {
-                            Text("Choice saved. This build still uses GPT-Transcribe.")
+                        if speechMode.isContinuous && !choosingHandsFreeSpeech {
+                            Text("Talk can act while you’re speaking.")
                                 .font(Theme.caption).foregroundStyle(Theme.textSecondary)
                         }
                     }
@@ -343,11 +351,11 @@ struct PreferencesCard: View {
 
     private var handsFreePicker: some View {
         VStack(alignment: .leading, spacing: Theme.small) {
-            Text("GPT-Live can take real actions on each complete instruction while you’re still speaking. Mistakes can’t be undone automatically.")
-                .font(Theme.caption.weight(.semibold))
-            Text("Hands-free streams continuous audio to OpenAI. GPT-Live, the instruction boundary model, and optional Decisions add cost.")
+            Text("Standard waits for a finished sentence. GPT-Live sends each complete instruction to the planner as you speak.")
                 .font(Theme.caption).foregroundStyle(Theme.textSecondary)
-            Text("Decisions helps choose when to evaluate the live transcript. This setting only applies to hands-free voice.")
+            Text(HandsFreeSpeechMode.live.warning)
+                .font(Theme.caption.weight(.semibold))
+            Text("Decisions can trigger an earlier boundary check. Hold-to-talk and the planning model have their own settings.")
                 .font(Theme.caption).foregroundStyle(Theme.textSecondary)
             Picker("Hands-Free Speech", selection: Binding(
                 get: { model.handsFreeSpeechMode ?? .transcribe },

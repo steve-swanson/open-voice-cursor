@@ -29,6 +29,7 @@ import SkySteerCore
     /// Talk was pressed or the talk key held, and macOS has not answered the microphone question yet. The microphone is
     /// still closed.
     @Published private(set) var talkPending = false
+    @Published private(set) var continuousTalk = false
     @Published private(set) var starting = false
     /// Records subsequent tasks locally while turned on. Stays as the user left it, off until then.
     @Published private(set) var isRecording: Bool
@@ -52,6 +53,7 @@ import SkySteerCore
     private var visionTask: Task<CoordinateSpace, Error>?
     /// The latest press of Talk, on or off. Whatever an older one still delivers is dropped.
     private var talkRequest = 0
+    private var stoppedThroughTicket: Int?
     private var live: LiveRun?
     private var handsFreeVoice: VoiceActivity = .idle
     private var heldVoice: VoiceActivity = .idle
@@ -105,8 +107,8 @@ import SkySteerCore
     /// The user is busy with Open Voice Cursor, by task or by voice, so nothing may take the keyboard.
     var isBusy: Bool { hud.isActive || talking || talkPending || holding }
     /// Also a paused task can be dropped for good.
-    var canStop: Bool { hud.isActive || hud.phase == .paused }
-    var canContinue: Bool { canTakeTask && hud.isResumable }
+    var canStop: Bool { continuousTalk || hud.isActive || hud.phase == .paused }
+    var canContinue: Bool { canTakeTask && hud.isResumable && !continuousTalk }
 
     // MARK: Permissions and model check
 
@@ -129,6 +131,9 @@ import SkySteerCore
             notice = "\(lost.title) was turned off, so Execute ended."
         } else if let missing = missingForExecute, permissions[missing] == true, notice == Self.executeNeeds(missing) {
             notice = "\(missing.title) is on. Choose Start Now when you are ready."
+        } else if continuousTalk, talking, permissions[.microphone] != true {
+            closeTalk()
+            notice = "Microphone access was turned off. GPT-Live ended."
         }
     }
 
@@ -309,6 +314,7 @@ import SkySteerCore
             Task { await old.shutdown() }
         }
         hud = HUDState()
+        stoppedThroughTicket = nil
         (holding, unheard) = (false, false)
         (handsFreeVoice, heldVoice, voiceActivity) = (.idle, .idle, .idle)
         audioLevel = 0
@@ -355,6 +361,7 @@ import SkySteerCore
             return
         }
         live.submit(text, sentAt: sentAt)
+        if continuousTalk { voidTalk() }
     }
 
     /// Ends the task. The microphone and the session have their own buttons.
@@ -364,13 +371,17 @@ import SkySteerCore
         unheard = false
         guard live != nil else { return }
         live?.stop()
+        if handsFreeSpeechMode?.isContinuous == true {
+            stoppedThroughTicket = live?.inputTicket
+            if continuousTalk { voidTalk() }
+        }
         hud.stoppedByUser()
     }
 
     /// Only ever the user's own press. The task goes on from a new picture and from what it has done; nothing queued
     /// before is restored and nothing is sent twice.
     func continueTask() {
-        guard canContinue else { return }
+        guard canContinue, !continuousTalk else { return }
         unheard = false
         live?.continueTask()
     }
@@ -378,7 +389,8 @@ import SkySteerCore
     /// The task field opens while a task runs: the keyboard and mouse are the user's until they send or continue.
     func pauseForTyping() {
         unheard = false
-        if hud.isActive { live?.pauseForTyping() }
+        if continuousTalk || hud.isActive { live?.pauseForTyping() }
+        if continuousTalk { voidTalk() }
     }
 
     func toggleTalk() async {
@@ -399,6 +411,32 @@ import SkySteerCore
         talkRequest += 1
         let request = talkRequest
         talkPending = true
+        if let choice = handsFreeSpeechMode, choice.isContinuous {
+            continuousTalk = true
+            (holding, heldVoice, unheard, notice) = (false, .idle, false, nil)
+            audioLevel = 0
+            syncVoiceActivity()
+            await live.startContinuousVoice(apiKey: key, decisions: choice == .liveWithDecisions, authorize: { [weak self] in
+                guard let self, request == self.talkRequest else { return false }
+                let granted = await self.check(.microphone, request: false)
+                guard request == self.talkRequest, !Task.isCancelled else { return false }
+                if granted { return true }
+                let allowed = await self.check(.microphone, request: true)
+                return allowed && request == self.talkRequest && !Task.isCancelled
+            }, onStatus: { [weak self] status in
+                guard let self, request == self.talkRequest else { return }
+                switch status {
+                case .ready:
+                    self.talkPending = false
+                    self.talking = true
+                    self.hud.voiceWaiting()
+                case .ended(let message):
+                    self.voidTalk()
+                    self.notice = message
+                }
+            })
+            return
+        }
         var microphone = await check(.microphone, request: false)
         // A second press or the end of the session while macOS was asking keeps the microphone closed.
         guard request == talkRequest else { return }
@@ -436,6 +474,7 @@ import SkySteerCore
     private func voidTalk() {
         talkRequest += 1
         talkPending = false
+        continuousTalk = false
         handsFreeVoice = .idle
         syncVoiceActivity()
         guard talking else { return }
@@ -462,7 +501,10 @@ import SkySteerCore
         guard generation == self.generation, hasLive else { return }
         switch event {
         case .voice(let status): held(status)
-        case .toggleHandsFree: Task { await toggleTalk() }
+        case .toggleHandsFree: Task {
+            guard generation == self.generation else { return }
+            await toggleTalk()
+        }
         case .needsMicrophone: Task { await askForMicrophone(generation: generation) }
         case .unavailable: notice = Self.localVoiceNotice
         case .failed(let error): notice = "The microphone could not start: \(Self.describe(error)). You can still type."
@@ -470,6 +512,7 @@ import SkySteerCore
     }
 
     private func held(_ status: VoiceStatus) {
+        guard !continuousTalk else { return }
         if status == .unheard {
             unheard = true
             return
@@ -530,6 +573,7 @@ import SkySteerCore
 
     func receive(_ event: LabEvent, generation: Int) {
         guard generation == self.generation else { return }
+        if let stoppedThroughTicket, event.run < stoppedThroughTicket, event.reason != .listeningLost { return }
         hud.apply(event)
         // Taking over or stopping a task leaves the microphone as it is. Without the monitor no words can act any more.
         if event.reason == .listeningLost, talking { closeTalk() }
