@@ -333,6 +333,51 @@ final class ContinuousVoiceInputTests: XCTestCase {
         }
     }
 
+    func testUnhintedIgnoreMayOmitAnOriginalTrailingSpace() async {
+        let trial = Trial()
+        await start(trial)
+        let closed = "The room was warm. "
+        let action = "Show the calendar."
+        let speech = closed + action
+        trial.socket.push(delta(1, speech))
+        await answer(trial, 1, pending: speech, kind: .ignore, prefix: closed)
+        await answer(trial, 2, pending: speech, kind: .freshAppend, prefix: speech)
+        await answer(trial, 3, pending: speech, kind: .ignore, prefix: String(closed.dropLast()))
+
+        await waitUntil { trial.instructions.map(\.text) == [action] }
+        XCTAssertEqual(trial.instructions.first?.startOffset, closed.utf8.count)
+        XCTAssertEqual(trial.instructions.first?.endOffset, speech.utf8.count)
+        await finish(trial)
+    }
+
+    func testUnhintedIgnoreRejectsInventedOrNonASCIISeparatorsAndChangedText() async {
+        let closed = "The café closed."
+        let cases = [
+            (" Open the calendar.", closed + "  "),
+            (" Open the calendar.", closed + " Open"),
+            (", open the calendar.", closed + ","),
+            ("\nOpen the calendar.", closed + "\n"),
+            ("\u{00A0}Open the calendar.", closed + "\u{00A0}"),
+            (" \u{0301}Open the calendar.", closed + " "),
+            (" Open the calendar.", "The cafe\u{0301} closed."),
+            (" Open the calendar.", "the café closed."),
+        ]
+        for (action, proposedIgnore) in cases {
+            let trial = Trial()
+            await start(trial)
+            let speech = closed + action
+            trial.socket.push(delta(1, speech))
+            await answer(trial, 1, pending: speech, kind: .ignore, prefix: closed)
+            await answer(trial, 2, pending: speech, kind: .freshAppend, prefix: speech)
+            await answer(trial, 3, pending: speech, kind: .ignore, prefix: proposedIgnore)
+
+            await waitUntil { trial.outcomes == [.ignore, .wait, .wait] }
+            XCTAssertTrue(trial.instructions.isEmpty)
+            XCTAssertTrue(trial.commits.isEmpty)
+            await finish(trial)
+        }
+    }
+
     func testNewWordsFenceAnInFlightUnhintedConfirmation() async {
         let trial = Trial()
         await start(trial)
@@ -456,7 +501,7 @@ final class ContinuousVoiceInputTests: XCTestCase {
         XCTAssertEqual(verification?.pauseOffsets, scoped.pauseOffsets)
         XCTAssertNil(verification?.proposedIgnoreBytes)
         XCTAssertTrue(trial.instructions.isEmpty)
-        await trial.classifier.answer(.init(kind: .ignore, prefix: retained))
+        await trial.classifier.answer(.init(kind: .ignore, prefix: retained + " "))
         await waitUntil { trial.instructions.map(\.text) == [action] }
         XCTAssertEqual(trial.instructions.first?.startOffset, transcript.utf8.count)
         XCTAssertEqual(trial.instructions.first?.endOffset, (transcript + action).utf8.count)

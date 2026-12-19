@@ -541,7 +541,9 @@ package final class ContinuousVoiceInput {
             return commit(recovery.kind, prefix: recovery.prefix, end: recovery.end, text: recovery.prefix,
                           start: consumed, check: check, at: at)
         }
-        guard proposal.kind == .ignore, proposal.prefix.utf8.elementsEqual(recovery.ignoredPrefix.utf8) else {
+        guard proposal.kind == .ignore,
+              Self.matchesIgnoreBoundary(proposal.prefix, expected: recovery.ignoredPrefix, in: check.input.pending)
+        else {
             // A disagreement leaves the full speech pending until new input or expiry.
             quietCheckedOffset = check.endOffset
             return record(.wait, check: check, at: at)
@@ -549,6 +551,19 @@ package final class ContinuousVoiceInput {
         let start = consumed + recovery.ignoredPrefix.utf8.count
         commit(recovery.kind, prefix: recovery.prefix, end: recovery.end, text: recovery.text,
                start: start, check: check, at: at)
+    }
+
+    private static func matchesIgnoreBoundary(_ prefix: String, expected: String, in snapshot: String) -> Bool {
+        // Character prefixes enforce both a valid split and a verbatim match in the checked snapshot.
+        guard snapshot.prefix(prefix.count).utf8.elementsEqual(prefix.utf8),
+              snapshot.prefix(expected.count).utf8.elementsEqual(expected.utf8)
+        else { return false }
+        let prefixBytes = prefix.utf8.count
+        let expectedBytes = expected.utf8.count
+        let start = min(prefixBytes, expectedBytes)
+        let length = abs(prefixBytes - expectedBytes)
+        // Treat only actual ASCII spaces between the two splits as equivalent. The caller keeps its original split.
+        return snapshot.utf8.dropFirst(start).prefix(length).allSatisfy { $0 == 0x20 }
     }
 
     private func commit(_ kind: VoiceBoundaryProposal.Kind, prefix: String, end: String.Index, text: String,
