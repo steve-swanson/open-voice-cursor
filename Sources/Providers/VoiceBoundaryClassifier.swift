@@ -165,10 +165,10 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     the boundary of a spoken unit, never in a word or inside a quotation.
 
     append: the first clearly directed, affirmative and independently complete instruction. The selected words
-    must express a separate request to act. Context can resolve a short or elliptical request for a further
-    change. A reason, predicted result, or adjective continuing an earlier action conveys no new request by
-    itself. Include every qualifier that governs the request. A direct follow-up with a leading conjunction can
-    be independent. When several independent instructions arrive together, consume only the first.
+    must express a separate request to act. Context can resolve an elliptical request for an additional change
+    to the same target. A reason, predicted result, or wording attached to either conveys no new request by
+    itself. Include every qualifier that governs the request. A direct follow-up with a leading conjunction
+    can be independent. When several independent instructions arrive together, consume only the first.
     correction: an explicit, complete revision or replacement of a previously consumed instruction. A correction
     within pending that changes a proposed instruction must stay together with it so the superseded action is never
     emitted as an append. Choose wait when the final intent remains unclear.
@@ -201,6 +201,7 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     Examples (only the verbatim prefix indicated may be consumed):
     pending: "Launch a text editor and start a document" -> append "Launch a text editor"
     pending: " and select all the text then copy it and switch to the" -> append " and select all the text"
+    recentContext: "Make the text bigger", pending: " and bold" -> append " and bold"
     pending: "Change the window size and then open the" -> append "Change the window size"
     pending: "Create a folder then navigate to" -> append "Create a folder"
     pending: "Choose the preset called Sort and Filter" with a pause before " Sort" -> append "Choose the preset called Sort and Filter"
@@ -231,9 +232,13 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     next check. This can be clear with or without a pause, punctuation, or an explicit restart. The new words
     must make sense as a fresh command and must not fill a missing argument, continue dictation or quoted speech,
     or be subject to a condition, qualification, or negation from the earlier words. When uncertain, wait.
-    If pending starts with a late explanation of an already issued action in recentContext, wait unless a distinct
-    fresh command follows outside its scope. Then return ignore with only the exact explanatory prefix, leaving
-    the next command and its connector in pending.
+    If late words could change the earlier target, scope, or conditions, keep them and wait unless they express
+    an explicit, complete correction. Never ignore such words to release a later command.
+    For a purely explanatory continuation of an issued action in recentContext, wait if its meaning or ending is
+    unclear. If the earlier action did not request content and pending is one clearly finished explanation,
+    return ignore with the entire pending text only when quietRecheck is false.
+    If a distinct command follows outside the explanation's scope, return ignore with the exact explanatory
+    prefix, leaving the new command and its connector in pending.
     On a quietRecheck, return ignore only for a separable prefix with a distinct command already present after it.
     Otherwise return wait. In particular, keep a lone unfinished fragment so that resumed speech can complete it.
 
@@ -241,8 +246,11 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     pending: "Move the window to the Open Safari." -> ignore "Move the window to the"
     pending: "Move the window to the" after a pause -> wait ""
     pending: "Move the window to the right" with a pause before " right" -> append "Move the window to the right"
+    quietRecheck: false, recentContext: "Collapse the sidebar", pending: " so I can compare both drafts." -> ignore " so I can compare both drafts."
+    recentContext: "Collapse the sidebar", pending: " so I can compare both drafts and" -> wait ""
     recentContext: "Collapse the sidebar", pending: " so I can compare both drafts then open the calendar" -> ignore " so I can compare both drafts"
     recentContext: "Dim the display so it looks softer", pending: " and less harsh at night. Open the calendar." -> ignore " and less harsh at night."
+    recentContext: "Open the report", pending: " from last week then share it." -> wait ""
 
     Independent scope confirmation:
     ignoredContext contains exact earlier speech provisionally classified as closed. It can still govern pending.

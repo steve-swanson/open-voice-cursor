@@ -203,6 +203,42 @@ final class ContinuousVoiceInputTests: XCTestCase {
         await finish(trial)
     }
 
+    func testClosedLateExplanationCanStayIdleWithoutChangingIssuedAction() async throws {
+        let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
+                                        quietPeriod: .milliseconds(70), pendingSpeechTimeout: .milliseconds(300)))
+        await start(trial)
+        let first = "Collapse the sidebar"
+        let explanation = " so I can compare both drafts."
+        let next = " Open the calendar."
+        trial.socket.push(delta(1, first))
+        await answer(trial, 1, pending: first, kind: .append, prefix: first)
+        await waitUntil { trial.instructions.map(\.text) == [first] }
+        let issued = trial.instructions
+
+        trial.socket.push(delta(2, explanation))
+        await answer(trial, 2, pending: explanation, kind: .ignore, prefix: explanation)
+        await waitUntil { trial.outcomes == [.append, .ignore] }
+        try await Task.sleep(for: .milliseconds(400))
+        let idleChecks = await trial.classifier.inputs
+        XCTAssertEqual(idleChecks.map(\.quietRecheck), [false, false])
+        XCTAssertEqual(idleChecks.last?.recentContext, first)
+        XCTAssertTrue(trial.failures.isEmpty)
+        XCTAssertFalse(trial.socket.closed)
+        XCTAssertEqual(trial.instructions, issued)
+        XCTAssertEqual(trial.commits, [first.utf8.count])
+
+        trial.socket.push(delta(3, next))
+        await answer(trial, 3, pending: explanation + next, kind: .freshAppend, prefix: explanation + next)
+        XCTAssertEqual(trial.instructions, issued)
+        await answer(trial, 4, pending: explanation + next, kind: .ignore, prefix: explanation)
+        await waitUntil { trial.instructions.map(\.text) == [first, next] }
+        let resumedChecks = await trial.classifier.inputs
+        XCTAssertEqual(resumedChecks.map(\.proposedIgnoreBytes), [nil, nil, explanation.utf8.count, nil])
+        XCTAssertEqual(trial.instructions.first, issued.first)
+        XCTAssertEqual(trial.instructions.last?.startOffset, (first + explanation).utf8.count)
+        await finish(trial)
+    }
+
     func testQuietRecheckCanSeparateAFreshCommandAlreadyBuffered() async {
         let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
                                         quietPeriod: .milliseconds(120)))
