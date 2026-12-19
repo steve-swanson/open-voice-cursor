@@ -206,9 +206,9 @@ final class GatedContinuousAudio: AudioSource {
         let run = LiveBrainRun(brain: brain, bridge: bridge, screen: screen, takeover: takeover,
                                supportsVoice: config.provider.supportsVoice,
                                mayUseMicrophone: { Permissions.mayUseMicrophone },
-                               onContinuousLevel: { onLevel($0) }) { target, key, status in
+                               onContinuousLevel: { onLevel($0) }, makeVoice: { target, key, status in
             VoiceInput(target: target, apiKey: key, options: SpeechHints.options(), onStatus: status, onLevel: onLevel)
-        }
+        })
         observer.run = run
         if config.provider.supportsVoice {
             run.listenToTalkKey(apiKey: key, log: log, mayListen: { Permissions.mayUseMicrophone }, notify: callbacks.onTalkKey)

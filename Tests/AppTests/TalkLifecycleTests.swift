@@ -98,9 +98,9 @@ import SkySteerCore
                               reader: { request, _, first, line in try await model.reply(to: request, first: first, line: line) })
         brain.start()
         let bridge = LiveBridge(gate: brain.gate) { work in DispatchQueue.main.async { MainActor.assumeIsolated { work(brain) } } }
-        return LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil) { target, _, status in
+        return LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil, makeVoice: { target, _, status in
             VoiceInput(target: target, audio: room.microphone(), connect: { ScriptedSocket() }, onStatus: status)
-        }
+        })
     }
 
     private func settle() async {

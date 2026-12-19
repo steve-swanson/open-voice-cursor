@@ -22,11 +22,11 @@ import SkySteerCore
         brain.start()
         let brain = self.brain!
         bridge = LiveBridge(gate: brain.gate) { work in DispatchQueue.main.async { MainActor.assumeIsolated { work(brain) } } }
-        run = LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil) { target, _, status in
+        run = LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil, makeVoice: { target, _, status in
             var options = VoiceOptions()
             options.reconnectAfter = 0.02
             return VoiceInput(target: target, options: options, audio: desk.microphone(), connect: { try desk.connect() }, onStatus: status)
-        }
+        })
         run.listenToTalkKey(apiKey: "k", log: log, mayListen: { allowed.isOn }, notify: { keys.add($0) })
         // The connection of the talk key is the first.
         await until { self.desk.sockets.count == 1 }
@@ -247,9 +247,9 @@ import SkySteerCore
     func testWithoutMicrophoneAccessThereIsNoConnectionBeforeAHoldThatHasIt() async {
         await run.shutdown()
         let desk = Desk(), allowed = Flag(false)
-        run = LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil) { target, _, status in
+        run = LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil, makeVoice: { target, _, status in
             VoiceInput(target: target, audio: desk.microphone(), connect: { try desk.connect() }, onStatus: status)
-        }
+        })
         run.listenToTalkKey(apiKey: "k", log: log, mayListen: { allowed.isOn }, notify: { _ in })
         bridge.talk(.pressed)
         bridge.talk(.released)
@@ -614,9 +614,9 @@ import SkySteerCore
                                   reader: { request, _, first, line in try await script.reply(to: request, first: first, line: line) })
             brain.start()
             bridge = LiveBridge(gate: brain.gate) { work in DispatchQueue.main.async { MainActor.assumeIsolated { work(brain) } } }
-            let run = LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil) { target, _, status in
+            let run = LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil, makeVoice: { target, _, status in
                 VoiceInput(target: target, audio: desk.microphone(), connect: { try desk.connect() }, onStatus: status)
-            }
+            })
             run.listenToTalkKey(apiKey: "k", log: nil, mayListen: { true }, notify: callbacks.onTalkKey)
             return run
         }
