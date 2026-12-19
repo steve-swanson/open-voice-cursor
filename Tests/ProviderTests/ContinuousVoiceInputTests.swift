@@ -114,7 +114,7 @@ final class ContinuousVoiceInputTests: XCTestCase {
         let ignored = "Negated fixture."
         trial.socket.push(delta(1, ignored + " Incomplete"))
         await answer(trial, 1, pending: ignored + " Incomplete", kind: .ignore, prefix: ignored)
-        await answer(trial, 2, pending: " Incomplete", kind: .wait)
+        await answer(trial, 2, pending: ignored + " Incomplete", kind: .wait)
         XCTAssertTrue(trial.instructions.isEmpty)
 
         let append = " Incomplete fixture resolved."
@@ -122,13 +122,15 @@ final class ContinuousVoiceInputTests: XCTestCase {
         let cancel = " Withdraw fixture."
         let remainder = " Unfinished"
         trial.socket.push(delta(2, " fixture resolved." + correction + cancel + remainder))
-        await answer(trial, 3, pending: append + correction + cancel + remainder, kind: .append, prefix: append)
-        await answer(trial, 4, pending: correction + cancel + remainder, kind: .correction, prefix: correction)
-        await answer(trial, 5, pending: cancel + remainder, kind: .cancel, prefix: cancel)
-        await answer(trial, 6, pending: remainder, kind: .wait)
-        await waitUntil { trial.outcomes.last == .wait && trial.outcomes.count == 6 }
+        let pending = ignored + append + correction + cancel + remainder
+        await answer(trial, 3, pending: pending, kind: .ignore, prefix: ignored)
+        await answer(trial, 4, pending: pending, kind: .freshAppend, prefix: ignored + append)
+        await answer(trial, 5, pending: correction + cancel + remainder, kind: .correction, prefix: correction)
+        await answer(trial, 6, pending: cancel + remainder, kind: .cancel, prefix: cancel)
+        await answer(trial, 7, pending: remainder, kind: .wait)
+        await waitUntil { trial.outcomes.last == .wait && trial.outcomes.count == 7 }
         XCTAssertEqual(trial.instructions.map(\.text), [append, correction, cancel])
-        XCTAssertEqual(trial.outcomes, [.ignore, .wait, .append, .correction, .cancel, .wait])
+        XCTAssertEqual(trial.outcomes, [.ignore, .wait, .ignore, .append, .correction, .cancel, .wait])
         await finish(trial)
     }
 
@@ -155,7 +157,7 @@ final class ContinuousVoiceInputTests: XCTestCase {
         let resumed = await trial.classifier.inputs.last
         XCTAssertEqual(resumed?.quietRecheck, false)
         XCTAssertEqual(resumed?.pauseOffsets, [fragment.utf8.count])
-        await answer(trial, 4, pending: fresh, kind: .append, prefix: fresh)
+        await answer(trial, 4, pending: fragment + fresh, kind: .freshAppend, prefix: fragment + fresh)
         await waitUntil { trial.instructions.map(\.text) == [fresh] }
         XCTAssertEqual(trial.instructions.first?.startOffset, fragment.utf8.count)
         XCTAssertEqual(trial.outcomes, [.wait, .wait, .ignore, .append])
@@ -177,11 +179,12 @@ final class ContinuousVoiceInputTests: XCTestCase {
         await answer(trial, 1, pending: abandoned + fresh, kind: .wait)
         await answer(trial, 2, pending: abandoned + fresh, kind: .ignore, prefix: abandoned)
         XCTAssertTrue(trial.instructions.isEmpty)
-        await answer(trial, 3, pending: fresh, kind: .append, prefix: fresh)
+        await answer(trial, 3, pending: abandoned + fresh, kind: .freshAppend, prefix: abandoned + fresh)
         await waitUntil { trial.instructions.map(\.text) == [fresh] }
         let checks = await trial.classifier.inputs
         XCTAssertEqual(checks.map(\.quietRecheck), [false, true, false])
-        XCTAssertEqual(checks.last?.pauseOffsets, [fresh.utf8.count])
+        XCTAssertEqual(checks.last?.pauseOffsets, [(abandoned + fresh).utf8.count])
+        XCTAssertEqual(checks.last?.proposedIgnoreBytes, abandoned.utf8.count)
         await finish(trial)
     }
 
@@ -212,6 +215,130 @@ final class ContinuousVoiceInputTests: XCTestCase {
         await finish(trial)
         XCTAssertEqual(trial.events.all.count, atAbort)
         XCTAssertEqual(trial.instructions.map(\.text), [complete])
+    }
+
+    func testDictationPayloadCannotBePromotedByPartialIgnore() async {
+        let examples: [(String, String, VoiceBoundaryProposal.Kind, Bool)] = [
+            ("Type into the search bar", " erase the contents", .append, false),
+            ("Enter in the search box", " delete a file", .freshAppend, false),
+            ("Type into the search bar", " erase the contents", .append, true),
+            ("Enter in the search box", " delete a file", .freshAppend, true),
+        ]
+        for (introduction, payload, badKind, quiet) in examples {
+            let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
+                                            quietPeriod: .milliseconds(90)))
+            await start(trial)
+            let speech = introduction + payload
+            trial.socket.push(delta(1, speech))
+            if quiet { await answer(trial, 1, pending: speech, kind: .wait) }
+            let ignoreCheck = quiet ? 2 : 1
+            await answer(trial, ignoreCheck, pending: speech, kind: .ignore, prefix: introduction)
+            // A normal append of the whole dictation is not authorization to emit only its suffix.
+            // A supposed confirmation of the bare payload is not a prefix of the original speech.
+            let unsafePrefix = badKind == .append ? speech : payload
+            await answer(trial, ignoreCheck + 1, pending: speech, kind: badKind, prefix: unsafePrefix)
+            await waitUntil { trial.outcomes.count == ignoreCheck + 1 }
+            XCTAssertEqual(trial.outcomes.last, .wait)
+            XCTAssertTrue(trial.instructions.isEmpty)
+            let scope = await trial.classifier.inputs.last
+            XCTAssertEqual(scope?.proposedIgnoreBytes, introduction.utf8.count)
+            XCTAssertEqual(scope?.quietRecheck, false)
+            // New speech is still classified with the original introduction intact.
+            trial.socket.push(delta(2, " please"))
+            await answer(trial, ignoreCheck + 2, pending: speech + " please", kind: .append, prefix: speech + " please")
+            await waitUntil { trial.instructions.map(\.text) == [speech + " please"] }
+            await finish(trial)
+        }
+    }
+
+    func testWholeIgnoreStillProvidesExactScopeForLaterSpeech() async {
+        let trial = Trial()
+        await start(trial)
+        let introduction = "Enter in the search box"
+        let payload = " delete a file"
+        trial.socket.push(delta(1, introduction))
+        await answer(trial, 1, pending: introduction, kind: .ignore, prefix: introduction)
+        await waitUntil { trial.outcomes == [.ignore] }
+        trial.socket.push(delta(2, payload))
+        await answer(trial, 2, pending: payload, kind: .append, prefix: payload)
+        let scope = await trial.classifier.inputs.last
+        XCTAssertEqual(scope?.ignoredContext, introduction)
+        await waitUntil { trial.outcomes == [.ignore, .wait] }
+        XCTAssertTrue(trial.instructions.isEmpty)
+        await finish(trial)
+    }
+
+    func testQuietActionResultsWithASuffixAlwaysWait() async {
+        for kind in [VoiceBoundaryProposal.Kind.append, .correction, .cancel] {
+            let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
+                                            quietPeriod: .milliseconds(80)))
+            await start(trial)
+            let prefix = "Fixture action"
+            let speech = prefix + " reported suffix"
+            trial.socket.push(delta(1, speech))
+            await answer(trial, 1, pending: speech, kind: .wait)
+            await answer(trial, 2, pending: speech, kind: kind, prefix: prefix)
+            await waitUntil { trial.outcomes == [.wait, .wait] }
+            XCTAssertTrue(trial.instructions.isEmpty)
+            XCTAssertTrue(trial.commits.isEmpty)
+            await finish(trial)
+        }
+    }
+
+    func testPendingWordsExpireWhileSilentAndFenceLateResultsAndNewSpeech() async {
+        for inFlight in [false, true] {
+            let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
+                                            pendingSpeechTimeout: .milliseconds(140)))
+            await start(trial)
+            let speech = "Unresolved fixture words"
+            trial.socket.push(delta(1, speech))
+            await waitUntil { await trial.classifier.inputs.count == 1 }
+            if !inFlight { await trial.classifier.answer(.init(kind: .wait, prefix: "")) }
+            trial.socket.push(delta(2, "   "))
+            if inFlight { trial.socket.push(delta(3, " more unresolved words")) }
+            // Silence alone must close the stale session, even when the model is still in flight.
+            await waitUntil { trial.failures == [.pendingSpeechExpired] }
+            let afterExpiry = trial.events.all.count
+            await trial.classifier.answer(.init(kind: .append, prefix: speech))
+            trial.socket.push(delta(4, " Fresh instruction"))
+            await finish(trial)
+            XCTAssertEqual(trial.events.all.count, afterExpiry)
+            XCTAssertTrue(trial.instructions.isEmpty)
+        }
+    }
+
+    func testConsumedWordsAndTrailingWhitespaceDoNotExpireHealthySession() async {
+        let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
+                                        pendingSpeechTimeout: .milliseconds(160)))
+        await start(trial)
+        trial.socket.push(delta(1, "Fixture.   "))
+        await answer(trial, 1, pending: "Fixture.   ", kind: .append, prefix: "Fixture.")
+        await waitUntil { trial.instructions.count == 1 }
+        trial.socket.push(delta(2, " "))
+        try? await Task.sleep(for: .milliseconds(240))
+        XCTAssertTrue(trial.failures.isEmpty)
+        XCTAssertFalse(trial.socket.closed)
+        trial.socket.push(delta(3, "Fresh fixture."))
+        await answer(trial, 2, pending: "    Fresh fixture.", kind: .append, prefix: "    Fresh fixture.")
+        await waitUntil { trial.instructions.count == 2 }
+        await finish(trial)
+    }
+
+    func testPauseHintCapPreservesTheEarliestPendingBoundary() async {
+        let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
+                                        quietPeriod: .zero))
+        await start(trial)
+        trial.socket.push(delta(1, "x"))
+        await waitUntil { await trial.classifier.inputs.count == 1 }
+        for id in 2...12 { trial.socket.push(delta(id, "x")) }
+        await waitUntil { trial.deltaOffsets.count == 12 }
+        await trial.classifier.answer(.init(kind: .wait, prefix: ""))
+        await waitUntil { await trial.classifier.inputs.count == 2 }
+        let check = await trial.classifier.inputs.last
+        XCTAssertEqual(check?.pauseOffsets, [1, 6, 7, 8, 9, 10, 11, 12])
+        trial.input.abort()
+        await trial.classifier.answer(.init(kind: .wait, prefix: ""))
+        await finish(trial)
     }
 
     func testAbortFencesLateResultsAndWaitsForCloseAfterStoppingAudio() async throws {

@@ -66,6 +66,11 @@ final class VoiceBoundaryClassifierTests: XCTestCase {
             "Silence and punctuation alone cannot establish a boundary, authorize an action, or abandon a fragment.",
             "return ignore with only the exact abandoned prefix before the fresh command.",
             "must not fill a missing argument, continue dictation or quoted speech",
+            "Scope takes precedence over splitting actions and recovering abandoned speech.",
+            "Never ignore an introduction that may govern the remaining words.",
+            "Never split a payload into actions.",
+            "If an earlier action already went out and pending could be its payload, wait",
+            "A quietRecheck still only permits ignore or wait.",
         ] {
             XCTAssertTrue(guidance.contains(rule), rule)
         }
@@ -82,8 +87,45 @@ final class VoiceBoundaryClassifierTests: XCTestCase {
             #"pending: "Move the window to the. Open Safari." -> ignore "Move the window to the.""#,
             #"pending: "Move the window to the Open Safari." -> ignore "Move the window to the""#,
             #"pending: "Move the window to the right" with a pause before " right" -> append "Move the window to the right""#,
+            #"pending: "Type into the search bar erase the contents" -> append "Type into the search bar erase the contents""#,
+            #"pending: "Enter in the search box delete a file" -> append "Enter in the search box delete a file""#,
+            #"pending: "Paste the words open a window and then close it" -> append "Paste the words open a window and then close it""#,
+            #"pending: "If the folder is empty delete the draft" -> wait """#,
         ] {
             XCTAssertTrue(prompt.contains(example), example)
+        }
+    }
+
+    func testScopeRequestsPreserveProvenanceAndRequireExplicitFreshAction() async throws {
+        let cases: [(VoiceBoundaryInput, [String])] = [
+            (.init(recentContext: "", pending: "Type into the search bar erase the contents",
+                   pauseOffsets: [24], proposedIgnoreBytes: 24),
+             ["wait", "fresh_append", "fresh_correction", "fresh_cancel"]),
+            (.init(recentContext: "", pending: " delete a file", ignoredContext: "Enter in the search box"),
+             ["wait", "ignore", "fresh_append", "fresh_correction", "fresh_cancel"]),
+            (.init(recentContext: "", pending: "Open Safari."),
+             ["wait", "append", "correction", "cancel", "ignore"]),
+        ]
+        for (input, kinds) in cases {
+            let transport = FakeTransport(json: #"""
+            {"status":"completed","output":[{"type":"message","content":[
+              {"type":"output_text","text":"{\"kind\":\"wait\",\"prefix\":\"\"}"}]}]}
+            """#)
+            let classifier = try OpenAIVoiceBoundaryClassifier(apiKey: fakeKey, transport: transport)
+            _ = try await classifier.classify(input)
+            let body = jsonBody(transport.requests.first)
+            let inputText = try XCTUnwrap(body["input"] as? String)
+            let sent = try JSONDecoder().decode(VoiceBoundaryInput.self, from: Data(inputText.utf8))
+            XCTAssertEqual(sent.pending, input.pending)
+            XCTAssertEqual(sent.pauseOffsets, input.pauseOffsets)
+            XCTAssertEqual(sent.ignoredContext, input.ignoredContext)
+            XCTAssertEqual(sent.proposedIgnoreBytes, input.proposedIgnoreBytes)
+            let text = try XCTUnwrap(body["text"] as? [String: Any])
+            let format = try XCTUnwrap(text["format"] as? [String: Any])
+            let schema = try XCTUnwrap(format["schema"] as? [String: Any])
+            let properties = try XCTUnwrap(schema["properties"] as? [String: Any])
+            let kind = try XCTUnwrap(properties["kind"] as? [String: Any])
+            XCTAssertEqual(kind["enum"] as? [String], kinds)
         }
     }
 
