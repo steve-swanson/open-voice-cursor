@@ -23,6 +23,7 @@ enum TraceSchema {
         "speech_released",
         // The model wrote finish stuck and was sent back to try another way, with `pushbacks` and the new `effort`.
         "stuck_pushed_back",
+        "incremental_accepted", "incremental_request", "incremental_posted",
     ]
 
     /// Moments on the monotonic clock. An export gives them relative to the start of the task.
@@ -30,7 +31,7 @@ enum TraceSchema {
     static let amounts: Set<String> = [
         "wait_ms", "connect_ms", "encode_ms", "body_bytes", "guard_ms", "first_output_ms", "position", "changed_cells", "patch_changed", "text_length", "posts",
         "input_tokens", "cached_tokens", "output_tokens", "action", "sent", "verified", "not_done", "line", "lines", "streak", "notes_length",
-        "alive_ms", "idle_ms", "requests", "earlier_screens", "pushbacks",
+        "alive_ms", "idle_ms", "requests", "earlier_screens", "pushbacks", "sequence",
     ]
     /// Needed to sort lines into tasks. Never exported.
     static let links: Set<String> = ["task", "request", "utterance", "wall_ms"]

@@ -13,6 +13,7 @@ public final class LiveGate: @unchecked Sendable {
     /// The newest words that were taken to be acted on, from the moment they are taken, so before the main thread hears
     /// of them, until their task ends. Nil when there is nothing a takeover could interrupt.
     private var accepted: Int?
+    private var incremental: IncrementalSession?
     private var releaseDrag: (@Sendable () throws -> Void)?
 
     public init() {}
@@ -28,7 +29,7 @@ public final class LiveGate: @unchecked Sendable {
     /// Takes the words of `ticket`. False when anything newer has happened, or the session is over.
     func accept(_ ticket: Int) -> Bool {
         lock.withLock {
-            guard epoch == ticket, !closed else { return false }
+            guard epoch == ticket, !closed, incremental == nil else { return false }
             accepted = ticket
             return true
         }
@@ -59,7 +60,38 @@ public final class LiveGate: @unchecked Sendable {
     /// other input counts only against work, since the user may well click around while dictating. Nil when it
     /// interrupts nothing.
     public func takeOver(escape: Bool) -> Int? {
-        lock.withLock { accepted != nil || (escape && speaking) ? step(held: false, stop: true) : nil }
+        lock.withLock { accepted != nil || (escape && (speaking || incremental != nil)) ? step(held: false, stop: true) : nil }
+    }
+
+    /// Registers an opt-in stream before classification starts. A callback cannot register against a newer ticket.
+    func beginIncremental(from ticket: Int) -> IncrementalSession? {
+        lock.withLock {
+            guard epoch == ticket, !closed, !speaking, accepted == nil, incremental == nil else { return nil }
+            lastDiscard = step(held: false, stop: false)
+            let session = IncrementalSession()
+            incremental = session
+            return session
+        }
+    }
+
+    package func isCurrent(_ session: IncrementalSession) -> Bool {
+        lock.withLock { incremental == session }
+    }
+
+    /// Changes the input ticket at a task boundary or correction, keeping the stream registered.
+    func advanceIncremental(_ session: IncrementalSession, accept: Bool) -> Int? {
+        lock.withLock {
+            guard incremental == session else { return nil }
+            let next = step(held: false, stop: false)
+            (incremental, accepted) = (session, accept ? next : nil)
+            return next
+        }
+    }
+
+    /// Revokes immediately on a bridge thread. Deliver the returned ticket to stopTask on MainActor.
+    @discardableResult
+    package func revokeIncremental(_ session: IncrementalSession) -> Int? {
+        lock.withLock { incremental == session ? step(held: false, stop: true) : nil }
     }
 
     /// Stops because the words of `ticket` were lost, unless a stop or newer input has already replaced them.
@@ -128,6 +160,10 @@ public final class LiveGate: @unchecked Sendable {
     private func step(held: Bool, stop: Bool) -> Int {
         endDrag()
         epoch += 1
+        if incremental != nil {
+            lastDiscard = epoch
+            incremental = nil
+        }
         if stop { (lastStop, accepted) = (epoch, nil) }
         speaking = held
         return epoch
@@ -284,6 +320,7 @@ struct StepContext {
     /// Throws when the user stopped, took over, or a newer instruction arrived.
     var checkUser: () throws -> Void = {}
     var onGuard: (Double) -> Void = { _ in }
+    var onFirstPost: ((Double) -> Void)?
     /// Real input the latest command sent, also when it was refused halfway.
     private(set) var posted: (first: Double, count: Int)?
     /// The newest picture from before the latest command, when that is a left click.
@@ -773,7 +810,13 @@ struct StepContext {
     }
 
     private func notePost() {
-        posted = (posted?.first ?? nowMs(), (posted?.count ?? 0) + 1)
+        if let posted {
+            self.posted = (posted.first, posted.count + 1)
+        } else {
+            let at = nowMs()
+            posted = (at, 1)
+            onFirstPost?(at)
+        }
     }
 
     /// True when the last wait ended because the screen changed. Whatever the model planned after it assumed the

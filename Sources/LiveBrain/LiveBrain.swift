@@ -79,6 +79,21 @@ public struct Sent: Sendable {
 
     private var history: [[String: Any]] = []
     private var pending: [Words] = []
+    private struct IncrementalWord {
+        let text: String
+        let sequence: Int
+        let at: Double
+    }
+    private struct IncrementalStream {
+        let session: IncrementalSession
+        var queued: [IncrementalWord] = []
+        var completed: [String] = []
+    }
+    private var incremental: IncrementalStream?
+    private var incrementalActive: (session: IncrementalSession, run: Int, sequence: Int)?
+    private var incrementalSequence = 0
+    /// Observation only. The hook runs on MainActor and carries no task content.
+    package var onIncrementalTiming: ((IncrementalTiming) -> Void)?
     private let wake = AsyncStream<Void>.makeStream()
     private var taskOpen = false, stopRequested = false, speaking = false
     /// The ticket of the newest words taken in. A stop from before it is about something older.
@@ -145,6 +160,10 @@ public struct Sent: Sendable {
             if self.speaking { throw Refusal(code: "speaking", message: "the user started speaking", reason: .superseded) }
         }
         executor.onGuard = { [weak self] ms in self?.lastGuardMs = ms }
+        executor.onFirstPost = { [weak self] at in
+            guard let self, let active = self.incrementalActive else { return }
+            self.markIncremental(.inputHandoff, sequence: active.sequence, at: at)
+        }
     }
 
     public var isTaskOpen: Bool { taskOpen }
@@ -164,6 +183,88 @@ public struct Sent: Sendable {
     /// handshake. Sends nothing and touches no task.
     public func openConnection() { socket?.open() }
 
+    /// Call after Execute has started and before starting classification. Capture `gate.ticket` when arming the
+    /// stream and retain only the returned token. A paused task still needs a deliberate Continue or replacement.
+    package func beginIncremental(from ticket: Int) -> IncrementalSession? {
+        do { try (executor.sink as? any PreparedInputSink)?.checkListening() } catch { return nil }
+        guard loop != nil, !taskOpen, interrupted == nil,
+              let session = gate.beginIncremental(from: ticket) else { return nil }
+        incremental = IncrementalStream(session: session)
+        return session
+    }
+
+    /// Deliver ordered semantic events on MainActor. False means the event was rejected. Never retry with a fresh
+    /// token. A bridge can revoke synchronously through LiveGate, then deliver stopTask with the returned ticket.
+    @discardableResult
+    package func receiveIncremental(_ event: IncrementalInstruction, session: IncrementalSession) -> Bool {
+        guard incremental?.session == session, gate.isCurrent(session) else { return false }
+        let text: String
+        switch event {
+        case .append(let instruction):
+            guard !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            text = instruction
+        case .correct(let instruction):
+            guard !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  gate.advanceIncremental(session, accept: false) != nil else { return false }
+            incremental?.queued.removeAll()
+            if taskOpen, !taskEnded {
+                // The old command may still be reporting a partial post. Let it update the ledger before reuse.
+                pending.removeAll()
+                keep("The user corrected this instruction. Follow the correction.")
+                stopRequested = true
+                replan("words")
+                running?.cancel()
+                end(run, LabEvent(.stopped, run: run, reason: .superseded))
+            }
+            text = instruction
+        case .cancel:
+            guard let ticket = gate.revokeIncremental(session) else { return false }
+            stopTask(.cancelledByUser, advance: false, ticket: ticket)
+            return true
+        }
+        incrementalSequence += 1
+        let word = IncrementalWord(text: text, sequence: incrementalSequence, at: nowMs())
+        incremental?.queued.append(word)
+        markIncremental(.accepted, sequence: word.sequence, at: word.at)
+        if !taskOpen, startNextIncremental() { wake.continuation.yield() }
+        return true
+    }
+
+    private func markIncremental(_ stage: IncrementalTiming.Stage, sequence: Int, at: Double) {
+        let name: String
+        switch stage {
+        case .accepted: name = "incremental_accepted"
+        case .plannerRequest: name = "incremental_request"
+        case .inputHandoff: name = "incremental_posted"
+        }
+        (stage == .accepted ? log : taskLog ?? log)?.write(name, at: at, ["sequence": sequence])
+        onIncrementalTiming?(IncrementalTiming(stage: stage, sequence: sequence, at: at))
+    }
+
+    private func startNextIncremental() -> Bool {
+        guard let stream = incremental else { return false }
+        guard gate.isCurrent(stream.session) else {
+            incremental = nil
+            return false
+        }
+        guard let word = stream.queued.first,
+              let ticket = gate.advanceIncremental(stream.session, accept: true) else { return false }
+        incremental?.queued.removeFirst()
+        incrementalActive = (stream.session, ticket, word.sequence)
+        (run, heardAt, speaking) = (ticket, ticket, false)
+        pending = [Words(utterance: ticket, text: word.text, at: word.at)]
+        openTask()
+        emit(LabEvent(.instruction, run: ticket, note: word.text))
+        return true
+    }
+
+    /// A regular input path has already moved the gate and can now replace queued or running semantic input.
+    private func replaceIncremental() {
+        guard incremental != nil else { return }
+        incremental = nil
+        if incrementalActive != nil, !taskEnded { stopTask(.superseded, advance: false) }
+    }
+
     /// Typed text, or a voice transcript that is already final.
     public func submit(_ text: String) {
         hear(text: text)
@@ -174,6 +275,10 @@ public struct Sent: Sendable {
     /// void too, whether its transcript arrives later or is already waiting here. Typed words are not: sending them has
     /// taken the task up again.
     public func continueTask() {
+        if let session = incremental?.session {
+            gate.revokeIncremental(session)
+            replaceIncremental()
+        }
         if interrupted == nil, !taskOpen, !gate.isWorking {
             return onEvent(LabEvent(.stopped, run: gate.ticket, reason: .noInstruction, note: Rejection.noInstruction.text))
         }
@@ -198,6 +303,7 @@ public struct Sent: Sendable {
         guard !text.isEmpty else { return }
         let ticket = ticket ?? gate.advance()
         guard gate.accept(ticket) else { return }
+        replaceIncremental()
         let words = Words(utterance: ticket, text: text, at: nowMs(), sent: sent)
         log?.write("text_submitted", at: words.at, ["utterance": ticket])
         speaking = false
@@ -310,6 +416,7 @@ public struct Sent: Sendable {
     /// the gate and passes that ticket, so a late call cannot hold anything newer.
     public func holdForSpeech(ticket: Int) {
         guard gate.isCurrent(ticket) else { return }
+        replaceIncremental()
         speaking = true
         guard taskOpen, !stopRequested else {
             socket?.open()
@@ -325,6 +432,7 @@ public struct Sent: Sendable {
     /// Without an open task nothing happens, and a paused task stays paused.
     public func resumeAfterNoise(ticket: Int) {
         guard gate.isCurrent(ticket) else { return }
+        replaceIncremental()
         speaking = false
         // Also words of an earlier sentence that still wait here are open to takeover from now on.
         guard taskOpen, !stopRequested, gate.goOn(ticket, with: heardAt) else { return }
@@ -341,8 +449,10 @@ public struct Sent: Sendable {
     /// `ticket` of its stop: from another thread the stop can get here after newer words, which it must leave alone.
     /// A lost monitor is never out of date.
     public func stopTask(_ reason: Rejection = .cancelled, advance: Bool = true, ticket: Int? = nil) {
-        if let ticket, heardAt > ticket, reason != .listeningLost { return }
+        if let ticket, reason != .listeningLost,
+           heardAt > ticket || (!advance && incremental.map { gate.isCurrent($0.session) } == true) { return }
         if advance { gate.advance(stop: true) }
+        incremental = nil
         // Words that came in after an earlier stop and have no task yet.
         if stopRequested { pending.forEach { logDropped($0.sent, reason) } }
         let waiting = pending.filter { !$0.isContinue }
@@ -509,7 +619,10 @@ public struct Sent: Sendable {
             if pending.isEmpty {
                 taskOpen = false
                 gate.finish(run)
+                incrementalActive = nil
+                if !Task.isCancelled, startNextIncremental() { wake.continuation.yield() }
             } else {
+                incrementalActive = nil
                 openTask()
                 wake.continuation.yield()
             }
@@ -520,6 +633,7 @@ public struct Sent: Sendable {
     /// A failure of the old plan must not end the run that newer words just started.
     private func fail(_ error: Error) {
         guard pending.isEmpty, !stopRequested else { return }
+        if incrementalWasRevoked() { return }
         let rejection = error as? Rejection
         keep(rejection?.text ?? "The connection to the model failed.")
         end(run, LabEvent(.failed, run: run, reason: rejection ?? .modelFailed, note: rejection?.text ?? Self.failure(error)?.hint),
@@ -540,6 +654,14 @@ public struct Sent: Sendable {
         readerTask?.cancel()
     }
 
+    /// The bridge moves the gate before its stop reaches MainActor. Keep only the active ledger in case
+    /// the user explicitly continues after that stop.
+    private func incrementalWasRevoked() -> Bool {
+        guard let active = incrementalActive, !stopRequested, !gate.isCurrent(active.run) else { return false }
+        keep(Rejection.superseded.text)
+        return true
+    }
+
     private func task() async throws {
         emptyReplies = 0
         executor.forgetClick()
@@ -553,8 +675,22 @@ public struct Sent: Sendable {
         if posted { unseen = [(0, .none)] }
         // A task starts from the text of earlier ones, never from their pictures.
         (chain, socketFailed) = (nil, false)
-        history = Array(history.suffix(12))
+        let active = incrementalActive
+        if active != nil {
+            let completed = incremental?.completed ?? []
+            history = completed.isEmpty ? [] : [[
+                "role": "user",
+                "content": "Completed earlier instructions and their outcomes, for reference only. "
+                    + "Work only on the current instruction. Do not repeat earlier input.\n" + completed.joined(separator: "\n\n")
+            ]]
+            if incrementalWasRevoked() { return }
+        } else {
+            history = Array(history.suffix(12))
+        }
         var lookAt = posted ? lastInputAt.map { $0 + options.settle } : nil, click: ClickResult?, first = true, outdated = 0
+        if active != nil {
+            lookAt = max(nowMs(), lastInputAt.map { $0 + options.settle } ?? 0)
+        }
         var turns = 0, limit = options.maxTurns
         while limit.map({ turns < $0 }) ?? true {
             turns += 1
@@ -570,7 +706,11 @@ public struct Sent: Sendable {
                     else if let lookAt { await frames.settled(at: lookAt, after: click) } else { frames.latest }
             } while mustHold
             if stopRequested { break }
+            if incrementalWasRevoked() { return }
             guard let frame else { throw Rejection.streamStalled }
+            if active != nil, let lookAt, frame.capturedAt < lookAt, frames.checkedAt < lookAt {
+                throw Rejection.streamStalled
+            }
             // Real input that could not be posted is not worth a request or a screenshot. Posting checks again.
             do { try (executor.sink as? any PreparedInputSink)?.checkListening() } catch {
                 stopTask(.listeningLost)
@@ -583,6 +723,7 @@ public struct Sent: Sendable {
             first = false
             compact()
             let result = try await turn(frame)
+            if incrementalWasRevoked() { return }
             // Reading something long takes a turn per screen; a turn that learned nothing new still counts.
             if wroteNote, let most = options.maxTurns, let now = limit { limit = min(max(most, options.maxTurnsWithNotes), now + 1) }
             click = result.pacing.click
@@ -625,6 +766,7 @@ public struct Sent: Sendable {
                     }
                 }
                 if !pending.isEmpty || stopRequested { continue }
+                if incrementalWasRevoked() { return }
                 return conclude(ending)
             }
             if stopRequested { break }
@@ -671,7 +813,7 @@ public struct Sent: Sendable {
         case .answered(let text, let point):
             interrupted = nil
             taskLog?.write("answer_given", ["text_length": text.count, "notes_length": ledger.notesLength, "confirmed": point != nil])
-            end(run, LabEvent(.answered, run: run, note: text, point: point))
+            end(run, LabEvent(.answered, run: run, note: text, point: point), incrementalSuccess: true)
         case .asked(let question):
             askedQuestion = question
             keep("You asked the user: " + question)
@@ -688,11 +830,12 @@ public struct Sent: Sendable {
             end(run, LabEvent(.failed, run: run, reason: refusal, note: refusal!.text))
         case .done(let remark) where acted:
             interrupted = nil
-            end(run, LabEvent(.finished, run: run, note: remark ?? "Done"))
+            end(run, LabEvent(.finished, run: run, note: remark ?? "Done"), incrementalSuccess: true)
         case .done(let remark):
             // Saying "done" is the model's word only. Nothing ran for these words, and that is not a failure either.
             interrupted = nil
-            end(run, LabEvent(.finishedWithoutAction, run: run, note: (posted ? "No further action was taken." : "No action was taken.") + quoted(remark)))
+            end(run, LabEvent(.finishedWithoutAction, run: run, note: (posted ? "No further action was taken." : "No action was taken.") + quoted(remark)),
+                incrementalSuccess: true)
         case .unverified(let why):
             interrupted = nil
             end(run, LabEvent(.finishedWithoutAction, run: run, note: "No action was taken." + quoted(why)))
@@ -782,15 +925,19 @@ public struct Sent: Sendable {
         let log = taskLog?.scoped(["request": turnCount]), read = reader
         requestLog = log
         let socket = socketFailed ? nil : socket, key = key, box = ReplyBox(), sending = request
+        let gate = gate
         let bufferUntilStreamEnds = profile.bufferUntilStreamEnds
         streaming = true
         let turn = turnCount, run = self.run, started = nowMs()
+        let incremental = incrementalActive
+        if let incremental { markIncremental(.plannerRequest, sequence: incremental.sequence, at: started) }
         let received = recorder?.isRecording(taskCount) == true ? ReceivedReply() : nil
         emit(LabEvent(.request, run: run, turn: turn, frameID: frame.id))
         // Reading on its own task keeps arrival times right while a command is still running.
         let readerTask = Task.detached { [weak self] in
             let failure: Error?
             do {
+                if incremental != nil, !gate.isCurrent(run) { throw CancellationError() }
                 final class BufferedLines: @unchecked Sendable {
                     var items: [(String, Double)] = []
                 }
@@ -845,7 +992,8 @@ public struct Sent: Sendable {
         do { for try await piece in pieces {
             // The user changed the plan, started speaking or stopped, so the rest of it must not run, whether or not it
             // has already arrived.
-            if !pending.isEmpty || stopRequested || speaking || readerTask.isCancelled || self.run != run { break }
+            if !pending.isEmpty || stopRequested || speaking || readerTask.isCancelled || self.run != run
+                || (incremental != nil && !gate.isCurrent(run)) { break }
             guard case .line(let line, let arrived) = piece else {
                 if case .first(let at) = piece {
                     emit(LabEvent(.firstDelta, run: run, turn: turn, frameID: frame.id, ms: at - started))
@@ -1063,6 +1211,12 @@ public struct Sent: Sendable {
             cutShort = wokeEarly && executor.isOpeningApp(in: turn)
             if !outcome.ran || wokeEarly && !cutShort {
                 wokeUp = wokeEarly
+                // An incremental stream has later instructions ready to act. Stop it on a refused input so
+                // neither a retry nor a queued instruction can run after a partial post or a safety refusal.
+                if incremental != nil, case .refused(_, _, let reason, _) = outcome,
+                   !stopRequested, gate.isCurrent(run) {
+                    stopTask(reason)
+                }
                 break
             }
         } } catch { lost = error }
@@ -1116,6 +1270,7 @@ public struct Sent: Sendable {
         }
         if !results.isEmpty { history.append(["role": "user", "content": "Results:\n" + results.joined(separator: "\n")]) }
         try Task.checkCancellation()
+        if incremental != nil, invalid != nil, !isVoid { throw Rejection.invalid }
         // Speech has voided this request, so its end is no failure of the task.
         if let lost, ending == nil, !isCancelled, !speaking, self.run == run { throw lost }
         return (ending, isCancelled, pacing)
@@ -1135,7 +1290,7 @@ public struct Sent: Sendable {
     }
 
     /// Each run gets at most one terminal event.
-    private func end(_ run: Int, _ event: LabEvent, failure: String? = nil) {
+    private func end(_ run: Int, _ event: LabEvent, failure: String? = nil, incrementalSuccess: Bool = false) {
         // A task opened by the end of an earlier sentence still has the run of the task before it, which has ended.
         let outcome: String
         switch event.kind {
@@ -1147,6 +1302,19 @@ public struct Sent: Sendable {
         default: outcome = "stopped"
         }
         closeTask(outcome, reason: event.reason, failure: failure, note: event.note)
+        if let active = incrementalActive, active.run == run,
+           incremental?.session == active.session, !stopRequested {
+            if incrementalSuccess, gate.isCurrent(active.run) {
+                let instruction = String((ledger.instructions.last ?? "").prefix(500))
+                let result = String((event.note ?? outcome).prefix(300))
+                let summary = "Earlier instruction: \(instruction)\nOutcome: \(result)\n" + String(ledger.actionSummary.prefix(800))
+                let completed = (incremental?.completed ?? []) + [summary]
+                incremental?.completed = Array(completed.suffix(5))
+            } else {
+                gate.revokeIncremental(active.session)
+                incremental = nil
+            }
+        }
         guard ended.insert(run).inserted else { return }
         onEvent(event)
     }
