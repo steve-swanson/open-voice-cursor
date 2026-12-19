@@ -72,6 +72,14 @@ package final class ContinuousVoiceInput {
     private struct Check {
         let input: VoiceBoundaryInput
         let endOffset: Int
+        let recovery: Recovery?
+    }
+    private struct Recovery {
+        let kind: VoiceBoundaryProposal.Kind
+        let prefix: String
+        let end: String.Index
+        let ignoredPrefix: String
+        let text: String
     }
     private struct PendingWords {
         let endOffset: Int
@@ -101,6 +109,8 @@ package final class ContinuousVoiceInput {
     private var closedIgnoreBytes: Int?
     /// A partial ignore is only a proposal until a check confirms a separate action.
     private var proposedIgnoreBytes: Int?
+    /// A staged but not yet dispatched unhinted check of an exact transcript snapshot.
+    private var recoveryCheck: Check?
     private var pendingWords: [PendingWords] = []
     private var expiryAt: ContinuousClock.Instant?
     private var consumed = 0
@@ -182,6 +192,7 @@ package final class ContinuousVoiceInput {
         recentContext = ""
         closedIgnoreBytes = nil
         proposedIgnoreBytes = nil
+        recoveryCheck = nil
         pendingWords.removeAll()
         expiryTimer?.cancel()
         expiryTimer = nil
@@ -246,6 +257,7 @@ package final class ContinuousVoiceInput {
             if isQuiet(at: at) { rememberPause() }
             lastDeltaAt = at
             latestSource = sequence
+            recoveryCheck = nil
             endOffset += bytes
             pending += delta
             let lastWordEnd = Self.lastWordEnd(in: delta, totalBytes: bytes)
@@ -311,7 +323,9 @@ package final class ContinuousVoiceInput {
     private func schedule() {
         guard state == .listening, classification == nil else { return }
         let earliest: ContinuousClock.Instant
-        if let firstUnchecked {
+        if recoveryCheck != nil {
+            earliest = .now
+        } else if let firstUnchecked {
             let fallback = firstUnchecked.advanced(by: timing.fallbackDelay)
             earliest = min(fallback, decisionDue ?? fallback)
         } else if let quietCheckDue {
@@ -336,23 +350,29 @@ package final class ContinuousVoiceInput {
         scheduledFor = nil
         let at = ContinuousClock.now
         guard state == .listening, classification == nil, !expirePending(at: at), !pendingWords.isEmpty else { return }
-        let quietRecheck = firstUnchecked == nil
-        if quietRecheck {
-            guard let quietCheckDue, quietCheckDue <= at else { return }
-            quietCheckedOffset = endOffset
-        }
-        if isQuiet(at: at) { rememberPause() }
-        lastRequest = at
-        lastCheckedSource = latestSource
-        firstUnchecked = nil
-        decisionDue = nil
-        let allowsIgnoreExtension = closedIgnoreBytes != nil && proposedIgnoreBytes == nil
-        let check = Check(input: VoiceBoundaryInput(recentContext: recentContext, pending: pending,
+        let check: Check
+        if let verification = recoveryCheck {
+            recoveryCheck = nil
+            check = verification
+        } else {
+            let quietRecheck = firstUnchecked == nil
+            if quietRecheck {
+                guard let quietCheckDue, quietCheckDue <= at else { return }
+                quietCheckedOffset = endOffset
+            }
+            if isQuiet(at: at) { rememberPause() }
+            let allowsIgnoreExtension = closedIgnoreBytes != nil && proposedIgnoreBytes == nil
+            check = Check(input: VoiceBoundaryInput(recentContext: recentContext, pending: pending,
                                                     pauseOffsets: pauses.map { $0 - consumed },
                                                     quietRecheck: quietRecheck,
                                                     proposedIgnoreBytes: proposedIgnoreBytes ?? closedIgnoreBytes,
                                                     allowsIgnoreExtension: allowsIgnoreExtension ? true : nil),
-                          endOffset: endOffset)
+                          endOffset: endOffset, recovery: nil)
+        }
+        lastRequest = at
+        lastCheckedSource = latestSource
+        firstUnchecked = nil
+        decisionDue = nil
         observe(.metric(.boundaryRequest(endOffset: check.endOffset, at: at)))
         guard state == .listening, !expirePending(at: .now) else { return }
         classification = Task { [weak self, classifier] in
@@ -379,6 +399,9 @@ package final class ContinuousVoiceInput {
         watchdog?.cancel()
         watchdog = nil
         defer { schedule() }
+        if let recovery = check.recovery {
+            return verify(proposal, recovery: recovery, check: check, at: at)
+        }
         guard let proposal else { return retry(.failed, check: check, at: at) }
         if proposal.kind == .wait {
             guard proposal.prefix.isEmpty else { return retry(.invalid, check: check, at: at) }
@@ -420,8 +443,9 @@ package final class ContinuousVoiceInput {
         }
         let end = pending.index(pending.startIndex, offsetBy: prefix.count, limitedBy: pending.endIndex)
         guard let end, pending[..<end].utf8.elementsEqual(prefix.utf8),
-              // If new words overtook a result at the snapshot edge, the old result could omit a qualifier.
-              endOffset == check.endOffset || hasSnapshotSuffix
+              // Recovery requires a stable snapshot. Ordinary results can survive newer words when already
+              // followed by other words in the snapshot, which could establish the boundary.
+              endOffset == check.endOffset || (hasSnapshotSuffix && proposal.kind.confirmedAction == nil)
         else {
             if firstUnchecked == nil { firstUnchecked = at }
             return record(.stale, check: check, at: at)
@@ -445,11 +469,8 @@ package final class ContinuousVoiceInput {
             return record(.ignore, check: check, at: at)
         }
 
-        var text = prefix
-        var start = consumed
         if let ignoredBytes = check.input.proposedIgnoreBytes {
-            // Scope confirmation must name the ignored words and a fresh command together. A bare suffix,
-            // repeated ignore, or incomplete scope result cannot strip words from the source buffer.
+            // The scope result must name the ignored words and the complete fresh action together.
             proposedIgnoreBytes = nil
             guard prefixBytes > ignoredBytes,
                   let boundary = prefix.utf8.index(prefix.utf8.startIndex, offsetBy: ignoredBytes,
@@ -459,13 +480,41 @@ package final class ContinuousVoiceInput {
                 waitingOffset = check.endOffset
                 return record(.wait, check: check, at: at)
             }
-            text = String(prefix[split...])
-            start += ignoredBytes
+            let recovery = Recovery(kind: kind, prefix: prefix, end: end, ignoredPrefix: String(prefix[..<split]),
+                                    text: String(prefix[split...]))
+            // Judge the same complete snapshot without suggesting which words to ignore.
+            recoveryCheck = Check(input: VoiceBoundaryInput(recentContext: check.input.recentContext,
+                                                            pending: check.input.pending,
+                                                            pauseOffsets: check.input.pauseOffsets),
+                                  endOffset: check.endOffset, recovery: recovery)
+            return record(.wait, check: check, at: at)
         }
+        commit(kind, prefix: prefix, end: end, text: prefix, start: consumed, check: check, at: at)
+    }
 
+    private func verify(_ proposal: VoiceBoundaryProposal?, recovery: Recovery, check: Check,
+                        at: ContinuousClock.Instant) {
+        guard endOffset == check.endOffset, pending.utf8.elementsEqual(check.input.pending.utf8) else {
+            if firstUnchecked == nil { firstUnchecked = at }
+            return record(.stale, check: check, at: at)
+        }
+        guard let proposal else { return retry(.failed, check: check, at: at) }
+        classifierFailures = 0
+        guard proposal.kind == .ignore, proposal.prefix.utf8.elementsEqual(recovery.ignoredPrefix.utf8) else {
+            // A disagreement leaves the full speech pending until new input or expiry.
+            quietCheckedOffset = check.endOffset
+            return record(.wait, check: check, at: at)
+        }
+        let start = consumed + recovery.ignoredPrefix.utf8.count
+        commit(recovery.kind, prefix: recovery.prefix, end: recovery.end, text: recovery.text,
+               start: start, check: check, at: at)
+    }
+
+    private func commit(_ kind: VoiceBoundaryProposal.Kind, prefix: String, end: String.Index, text: String,
+                        start: Int, check: Check, at: ContinuousClock.Instant) {
         closedIgnoreBytes = nil
         let instructionDeadline = expiryAt
-        consumed += prefixBytes
+        consumed += prefix.utf8.count
         pending = String(pending[end...])
         pauses.removeAll { $0 <= consumed }
         // Words left from a partially consumed delta keep their original arrival time.
@@ -499,8 +548,13 @@ package final class ContinuousVoiceInput {
     private func retry(_ outcome: BoundaryOutcome, check: Check, at: ContinuousClock.Instant) {
         classifierFailures += 1
         record(outcome, check: check, at: at)
+        guard state == .listening else { return }
         if classifierFailures >= 2 { return fail(.classifierUnavailable) }
-        if firstUnchecked == nil, !check.input.quietRecheck { firstUnchecked = at }
+        if check.recovery != nil {
+            recoveryCheck = check
+        } else if firstUnchecked == nil, !check.input.quietRecheck {
+            firstUnchecked = at
+        }
     }
 
     private func record(_ outcome: BoundaryOutcome, check: Check, at: ContinuousClock.Instant) {
