@@ -1,0 +1,352 @@
+import Foundation
+
+/// A single opt-in listening session. Main-actor callbacks are ordered and can synchronously abort the session.
+/// The caller owns microphone permission, Execute consent, and the handling of each instruction.
+@MainActor
+package final class ContinuousVoiceInput {
+    package struct Instruction: Sendable, Equatable {
+        /// Exactly the consumed transcript bytes, including any leading whitespace.
+        package let text: String
+        package let startOffset: Int
+        package let endOffset: Int
+        package let at: ContinuousClock.Instant
+    }
+
+    package enum BoundaryOutcome: String, Sendable {
+        case wait, append, correction, cancel, ignore, stale, invalid, failed
+    }
+
+    package enum Metric: Sendable {
+        case delta(endOffset: Int, hasWords: Bool, at: ContinuousClock.Instant)
+        case boundaryRequest(endOffset: Int, at: ContinuousClock.Instant)
+        case boundaryResult(endOffset: Int, outcome: BoundaryOutcome, at: ContinuousClock.Instant)
+        case committed(endOffset: Int, at: ContinuousClock.Instant)
+    }
+
+    package enum Failure: String, Error, Sendable {
+        case handshakeTimeout, providerError, disconnected, invalidPCM, microphone, audioEnded
+        case invalidTranscript, transcriptLimit, classifierUnavailable
+    }
+
+    package enum Event: Sendable {
+        case ready(ContinuousClock.Instant)
+        case level(Double)
+        case append(Instruction)
+        case correction(Instruction)
+        case cancel(Instruction)
+        case metric(Metric)
+        case failed(Failure)
+    }
+
+    package struct Timing: Sendable {
+        let minimumInterval: Duration
+        let fallbackDelay: Duration
+        let decisionDelay: Duration
+        let classificationTimeout: Duration
+        let handshakeTimeout: Duration
+        let shutdownTimeout: Duration
+
+        package init(minimumInterval: Duration = .milliseconds(300), fallbackDelay: Duration = .milliseconds(550),
+                     decisionDelay: Duration = .milliseconds(120), classificationTimeout: Duration = .seconds(7),
+                     handshakeTimeout: Duration = .seconds(8), shutdownTimeout: Duration = .seconds(2)) {
+            self.minimumInterval = minimumInterval
+            self.fallbackDelay = fallbackDelay
+            self.decisionDelay = decisionDelay
+            self.classificationTimeout = classificationTimeout
+            self.handshakeTimeout = handshakeTimeout
+            self.shutdownTimeout = shutdownTimeout
+        }
+    }
+
+    private enum State { case idle, listening, ended }
+    private struct Check {
+        let input: VoiceBoundaryInput
+        let endOffset: Int
+    }
+
+    private let audio: any AudioSource
+    private let makeSocket: @Sendable () throws -> any TranscriptionSocket
+    private let classifier: any VoiceBoundaryClassifier
+    private let decisions: Bool
+    private let timing: Timing
+    private let observe: @MainActor (Event) -> Void
+    private let stopping = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+
+    private var state = State.idle
+    private var ready = false
+    private var runner: Task<Void, Never>?
+    private var timer: Task<Void, Never>?
+    private var scheduledFor: ContinuousClock.Instant?
+    private var classification: Task<Void, Never>?
+    private var watchdog: Task<Void, Never>?
+
+    private var pending = ""
+    private var recentContext = ""
+    private var consumed = 0
+    private var endOffset = 0
+    private var latestSource = 0
+    private var lastCheckedSource = 0
+    private var firstUnchecked: ContinuousClock.Instant?
+    private var decisionDue: ContinuousClock.Instant?
+    private var lastRequest: ContinuousClock.Instant?
+    private var classifierFailures = 0
+
+    package convenience init(apiKey: String, decisions: Bool, audio: any AudioSource = Microphone(),
+                             observe: @escaping @MainActor (Event) -> Void) throws {
+        let classifier = try OpenAIVoiceBoundaryClassifier(apiKey: apiKey)
+        self.init(audio: audio, makeSocket: {
+            try OpenAITranscriptionSocket(apiKey: apiKey, endpoint: LiveHandsFreeInput.endpoint)
+        }, classifier: classifier, decisions: decisions, timing: .init(), observe: observe)
+    }
+
+    package convenience init(audio: any AudioSource, socket: any TranscriptionSocket,
+                             classifier: any VoiceBoundaryClassifier, decisions: Bool, timing: Timing = .init(),
+                             observe: @escaping @MainActor (Event) -> Void) {
+        self.init(audio: audio, makeSocket: { socket }, classifier: classifier, decisions: decisions,
+                  timing: timing, observe: observe)
+    }
+
+    private init(audio: any AudioSource, makeSocket: @escaping @Sendable () throws -> any TranscriptionSocket,
+                 classifier: any VoiceBoundaryClassifier, decisions: Bool, timing: Timing,
+                 observe: @escaping @MainActor (Event) -> Void) {
+        self.audio = audio
+        self.makeSocket = makeSocket
+        self.classifier = classifier
+        self.decisions = decisions
+        self.timing = timing
+        self.observe = observe
+    }
+
+    deinit {
+        stopping.continuation.finish()
+        runner?.cancel()
+        timer?.cancel()
+        classification?.cancel()
+        watchdog?.cancel()
+    }
+
+    package func start() {
+        guard state == .idle else { return }
+        state = .listening
+        runner = Task.detached { [weak self, audio, makeSocket, timing, decisions, stopping] in
+            do {
+                try Task.checkCancellation()
+                let socket = try makeSocket()
+                let live = LiveHandsFreeInput(audio: audio, socket: socket, observe: { _ in })
+                try await live.runContinuously(decisions: decisions, stopping: stopping.stream,
+                                               handshakeTimeout: timing.handshakeTimeout,
+                                               shutdownTimeout: timing.shutdownTimeout, level: { [weak self] level in
+                    await self?.receivedLevel(level)
+                }, receive: { [weak self] event in
+                    await self?.receive(event)
+                })
+                await self?.fail(.disconnected)
+            } catch {
+                await self?.fail(Self.failure(error))
+            }
+        }
+    }
+
+    /// Drop pending text and fence any callback immediately. Transport cleanup runs asynchronously.
+    package func abort() {
+        guard state != .ended else { return }
+        state = .ended
+        pending = ""
+        recentContext = ""
+        timer?.cancel()
+        timer = nil
+        watchdog?.cancel()
+        watchdog = nil
+        classification?.cancel()
+        classification = nil
+        if ready {
+            stopping.continuation.yield(())
+        } else {
+            runner?.cancel()
+        }
+        stopping.continuation.finish()
+    }
+
+    /// Abort and wait for capture and the socket. An injected classifier that ignores task cancellation
+    /// may still return later. Its result is fenced by abort.
+    package func teardown() async {
+        abort()
+        await runner?.value
+    }
+
+    private func fail(_ failure: Failure) {
+        guard state == .listening else { return }
+        abort()
+        observe(.failed(failure))
+    }
+
+    private nonisolated static func failure(_ error: Error) -> Failure {
+        switch error as? LiveHandsFreeInput.Failure {
+        case .handshakeTimeout: .handshakeTimeout
+        case .providerError: .providerError
+        case .invalidPCM: .invalidPCM
+        case .microphone: .microphone
+        case .audioEnded: .audioEnded
+        case .invalidTranscript: .invalidTranscript
+        default: .disconnected
+        }
+    }
+
+    private func receivedLevel(_ level: Double) {
+        guard state == .listening else { return }
+        observe(.level(level))
+    }
+
+    private func receive(_ event: LiveHandsFreeInput.Observation) {
+        guard state == .listening else { return }
+        switch event {
+        case .ready(let at):
+            ready = true
+            observe(.ready(at))
+        case .transcript(let sequence, let delta, let at):
+            // Never classify a transcript whose unconsumed history had to be truncated.
+            let bytes = delta.utf8.count
+            guard bytes <= 16_384 - (endOffset - consumed) else { return fail(.transcriptLimit) }
+            latestSource = sequence
+            endOffset += bytes
+            pending += delta
+            observe(.metric(.delta(endOffset: endOffset, hasWords: Self.hasWords(delta), at: at)))
+            guard state == .listening, Self.hasWords(pending) else { return }
+            if firstUnchecked == nil { firstUnchecked = at }
+            schedule()
+        case .decision(let source, let affirmative, let at):
+            // A result can arrive after later deltas. It may advance a check only while the source
+            // still belongs to the unchecked input. The classifier sees all current text.
+            guard source > lastCheckedSource, firstUnchecked != nil else { return }
+            decisionDue = affirmative ? at.advanced(by: timing.decisionDelay) : nil
+            schedule()
+        case .delegation, .rejected:
+            break
+        }
+    }
+
+    private func schedule() {
+        guard state == .listening, classification == nil, let firstUnchecked else { return }
+        let fallback = firstUnchecked.advanced(by: timing.fallbackDelay)
+        let earliest = min(fallback, decisionDue ?? fallback)
+        let due = max(earliest, lastRequest?.advanced(by: timing.minimumInterval) ?? earliest)
+        guard due != scheduledFor else { return }
+        timer?.cancel()
+        scheduledFor = due
+        timer = Task { [weak self] in
+            do { try await ContinuousClock().sleep(until: due) }
+            catch { return }
+            guard !Task.isCancelled, self?.scheduledFor == due else { return }
+            self?.beginCheck()
+        }
+    }
+
+    private func beginCheck() {
+        timer = nil
+        scheduledFor = nil
+        guard state == .listening, classification == nil, Self.hasWords(pending) else { return }
+        let at = ContinuousClock.now
+        lastRequest = at
+        lastCheckedSource = latestSource
+        firstUnchecked = nil
+        decisionDue = nil
+        let check = Check(input: VoiceBoundaryInput(recentContext: recentContext, pending: pending),
+                          endOffset: endOffset)
+        observe(.metric(.boundaryRequest(endOffset: check.endOffset, at: at)))
+        guard state == .listening else { return }
+        classification = Task { [weak self, classifier] in
+            let result: VoiceBoundaryProposal?
+            do { result = try await classifier.classify(check.input) }
+            catch { result = nil }
+            guard !Task.isCancelled else { return }
+            self?.apply(result, to: check)
+        }
+        watchdog = Task { [weak self, timing] in
+            do { try await ContinuousClock().sleep(until: at.advanced(by: timing.classificationTimeout)) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            self?.record(.failed, check: check, at: .now)
+            self?.fail(.classifierUnavailable)
+        }
+    }
+
+    private func apply(_ proposal: VoiceBoundaryProposal?, to check: Check) {
+        guard state == .listening else { return }
+        classification = nil
+        watchdog?.cancel()
+        watchdog = nil
+        let at = ContinuousClock.now
+        defer { schedule() }
+        guard let proposal else { return retry(.failed, check: check, at: at) }
+        if proposal.kind == .wait {
+            guard proposal.prefix.isEmpty else { return retry(.invalid, check: check, at: at) }
+            classifierFailures = 0
+            return record(.wait, check: check, at: at)
+        }
+
+        let prefix = proposal.prefix
+        let snapshotPrefix = check.input.pending.prefix(prefix.count)
+        guard Self.hasWords(prefix), snapshotPrefix.utf8.elementsEqual(prefix.utf8) else {
+            return retry(.invalid, check: check, at: at)
+        }
+        classifierFailures = 0
+        let end = pending.index(pending.startIndex, offsetBy: prefix.count, limitedBy: pending.endIndex)
+        guard let end, pending[..<end].utf8.elementsEqual(prefix.utf8),
+              // If new words overtook a result at the snapshot edge, the old result could omit a qualifier.
+              endOffset == check.endOffset || Self.hasWords(check.input.pending.utf8.dropFirst(prefix.utf8.count))
+        else {
+            if firstUnchecked == nil { firstUnchecked = at }
+            return record(.stale, check: check, at: at)
+        }
+
+        let start = consumed
+        consumed += prefix.utf8.count
+        pending = String(pending[end...])
+        recentContext = Self.contextTail(recentContext + prefix)
+        if Self.hasWords(pending), firstUnchecked == nil { firstUnchecked = at.advanced(by: .zero - timing.fallbackDelay) }
+        let instruction = Instruction(text: prefix, startOffset: start, endOffset: consumed, at: at)
+        switch proposal.kind {
+        case .append:
+            record(.append, check: check, at: at)
+            if state == .listening { observe(.append(instruction)) }
+        case .correction:
+            record(.correction, check: check, at: at)
+            if state == .listening { observe(.correction(instruction)) }
+        case .cancel:
+            record(.cancel, check: check, at: at)
+            if state == .listening { observe(.cancel(instruction)) }
+        case .ignore:
+            return record(.ignore, check: check, at: at)
+        case .wait:
+            return
+        }
+        if state == .listening { observe(.metric(.committed(endOffset: consumed, at: at))) }
+    }
+
+    private func retry(_ outcome: BoundaryOutcome, check: Check, at: ContinuousClock.Instant) {
+        classifierFailures += 1
+        record(outcome, check: check, at: at)
+        if classifierFailures >= 2 { return fail(.classifierUnavailable) }
+        if firstUnchecked == nil { firstUnchecked = at }
+    }
+
+    private func record(_ outcome: BoundaryOutcome, check: Check, at: ContinuousClock.Instant) {
+        guard state == .listening else { return }
+        observe(.metric(.boundaryResult(endOffset: check.endOffset, outcome: outcome, at: at)))
+    }
+
+    private static func hasWords(_ text: String) -> Bool {
+        text.unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) &&
+            !CharacterSet.punctuationCharacters.contains($0) }
+    }
+
+    private static func hasWords(_ bytes: some Collection<UInt8>) -> Bool {
+        hasWords(String(decoding: bytes, as: UTF8.self))
+    }
+
+    private static func contextTail(_ context: String) -> String {
+        let bytes = context.utf8.suffix(768)
+        // Move a byte cutoff forward to the next scalar so context remains valid UTF-8.
+        return String(decoding: bytes.drop(while: { $0 & 0xC0 == 0x80 }), as: UTF8.self)
+    }
+}
