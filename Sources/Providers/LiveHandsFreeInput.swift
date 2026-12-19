@@ -7,7 +7,7 @@ package struct LiveHandsFreeInput: Sendable {
     private static let question = "blank_browser_tab_request"
 
     package enum Rejection: String, Sendable {
-        case duplicate, wrongTrigger, unknownSource, stale, invalidAnswer
+        case duplicate, wrongTrigger, unknownSource, stale, invalidAnswer, undecodedEvent
     }
 
     package enum Observation: Sendable {
@@ -63,7 +63,10 @@ package struct LiveHandsFreeInput: Sendable {
                         let raw = try await socket.receive()
                         let at = ContinuousClock.now
                         try Task.checkCancellation()
-                        guard let event = Self.decode(raw) else { continue }
+                        guard let event = Self.decode(raw) else {
+                            observe(.rejected(.undecodedEvent))
+                            continue
+                        }
                         switch event.type {
                         case "error": throw Failure.providerError
                         case "session.closed":
@@ -162,7 +165,7 @@ package struct LiveHandsFreeInput: Sendable {
         let event_id: String?
         let delta: String?
         let reason: String?
-        let start_ms: Int?
+        let start_ms: Double?
         let delegation_id: String?
         let trigger_id: String?
         let source_event_type: String?
@@ -172,7 +175,7 @@ package struct LiveHandsFreeInput: Sendable {
 
     private struct Receipts {
         private var transcripts: [String: Int] = [:]
-        private var transcriptStart: Int?
+        private var transcriptStart: Double?
         private var decisionIDs: Set<String> = []
         private var decidedSources: Set<Int> = []
         private var latestDecision = 0

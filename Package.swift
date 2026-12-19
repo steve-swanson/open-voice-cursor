@@ -20,7 +20,7 @@ let package = Package(
         .executableTarget(name: "VoiceTimingProbe", dependencies: ["Providers"], path: "Tools/VoiceTimingProbe"),
         .testTarget(name: "CoreTests", dependencies: ["SkySteerCore"]),
         .testTarget(name: "MacTests", dependencies: ["MacDesktop", "SkySteerCore"]),
-        .testTarget(name: "ProviderTests", dependencies: ["Providers", "SkySteerCore"]),
+        .testTarget(name: "ProviderTests", dependencies: ["Providers", "SkySteerCore", "VoiceTimingProbe"]),
         .testTarget(name: "LiveBrainTests", dependencies: ["LiveBrain", "Providers", "SkySteerCore"]),
         .testTarget(name: "AppTests", dependencies: ["SkySteerApp", "SkySteerCore"]),
     ]

@@ -147,6 +147,10 @@ final class PairedAudio: @unchecked Sendable {
         }
     }
 
+    private func stop(_ side: Side) {
+        lock.withLock { subscribers.removeValue(forKey: side)?.finish() }
+    }
+
     private func subscribe(_ side: Side) throws -> AsyncStream<Data> {
         try lock.withLock {
             guard !stopped, subscribers[side] == nil else { throw AudioFailure.duplicateStart }
@@ -202,6 +206,6 @@ final class PairedAudio: @unchecked Sendable {
         }
 
         func start() throws -> AsyncStream<Data> { try pair.subscribe(side) }
-        func stop() { pair.stop() }
+        func stop() { pair.stop(side) }
     }
 }

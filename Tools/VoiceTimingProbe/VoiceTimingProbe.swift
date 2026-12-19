@@ -127,7 +127,8 @@ private struct TrialReport {
 
     var measured: Bool {
         timing != nil && liveReady != nil && baselineReady != nil && liveError == nil && baselineError == nil
-            && prematureCloseCount == 0 && dropped == 0 && slip <= .milliseconds(50)
+            && prematureCloseCount == 0 && rejected[.undecodedEvent, default: 0] == 0
+            && dropped == 0 && slip <= .milliseconds(50)
             && liveAudio.bytes == expectedBytes && baselineAudio.bytes == expectedBytes
     }
 
@@ -146,7 +147,7 @@ private struct TrialReport {
             guard let time, let timing else { return "-" }
             return millis(timing.firstEnd.duration(to: time))
         }
-        let rejects: [LiveHandsFreeInput.Rejection] = [.duplicate, .wrongTrigger, .unknownSource, .stale, .invalidAnswer]
+        let rejects: [LiveHandsFreeInput.Rejection] = [.duplicate, .wrongTrigger, .unknownSource, .stale, .invalidAnswer, .undecodedEvent]
         let counts = rejects.map { "\($0.rawValue)=\(rejected[$0, default: 0])" }.joined(separator: " ")
         return """
         trial=\(trial) measured=\(measured) early_hit=\(measured && earlyHit) live_error=\(liveError ?? "-") baseline_error=\(baselineError ?? "-") \

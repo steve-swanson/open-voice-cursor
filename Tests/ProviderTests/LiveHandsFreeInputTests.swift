@@ -55,7 +55,8 @@ final class LiveHandsFreeInputTests: XCTestCase {
 
         socket.push(started)
         await waitUntil { audio.starts == 1 }
-        socket.push(delta("first", 100, "A synthetic"))
+        socket.push(#"{"type":"session.input_transcript.delta","delta":123}"#)
+        socket.push(delta("first", 100.5, "A synthetic"))
         socket.push(decision("unknown", source: "future"))
         socket.push(delta("second", 200, " phrase."))
         socket.push(delta("backdated", 99, "Old"))
@@ -69,7 +70,7 @@ final class LiveHandsFreeInputTests: XCTestCase {
         socket.push(#"{"type":"session.delegation.created"}"#)
         socket.push(delta("third", 300, " Still synthetic."))
         socket.push(decision("valid-negative", source: "third", choice: "no"))
-        await waitUntil { observations.all.count == 15 }
+        await waitUntil { observations.all.count == 16 }
 
         var receipts: [String] = []
         var transcriptReceived: ContinuousClock.Instant?
@@ -87,7 +88,7 @@ final class LiveHandsFreeInputTests: XCTestCase {
             }
         }
         XCTAssertEqual(receipts, [
-            "ready", "delta-1", "unknownSource", "delta-2", "stale", "wrongTrigger", "wrongTrigger",
+            "ready", "undecodedEvent", "delta-1", "unknownSource", "delta-2", "stale", "wrongTrigger", "wrongTrigger",
             "invalidAnswer", "decision-2-true", "duplicate", "duplicate", "stale", "delegation", "delta-3", "decision-3-false",
         ])
         XCTAssertEqual(socket.sentTypes, ["session.start"])
@@ -164,7 +165,7 @@ final class LiveHandsFreeInputTests: XCTestCase {
         XCTAssertEqual(audio.stops, 1)
     }
 
-    private func delta(_ id: String, _ start: Int, _ text: String) -> String {
+    private func delta(_ id: String, _ start: Double, _ text: String) -> String {
         #"{"type":"session.input_transcript.delta","event_id":"\#(id)","start_ms":\#(start),"delta":"\#(text)"}"#
     }
 
