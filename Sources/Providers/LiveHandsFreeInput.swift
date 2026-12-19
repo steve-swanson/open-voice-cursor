@@ -125,7 +125,7 @@ package struct LiveHandsFreeInput: Sendable {
             "speech_eagerness": "high",
             "audio": ["format": ["type": "audio/pcm", "rate": 24_000] as [String: Any]],
             "instructions": "Listen to the speaker. Delegate actionable requests to the client. Wait for the client and do not claim any action was performed.",
-            "delegation": NSNull(),
+            "delegation": ["type": "client"],
             "triggers": [[
                 "type": "decisions",
                 "event_type": inputDelta,
