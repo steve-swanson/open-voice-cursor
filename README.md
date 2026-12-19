@@ -56,7 +56,7 @@ We ran all four open-source agents on `gpt-6.1-terra`. Skydive’s model is not 
 
 Open Voice Cursor is an open-source macOS menu-bar app written in Swift. It uses the screen, mouse and keyboard, so your apps need no plug-ins.
 
-- **Talk or type.** Hold **Right Command** to speak or press it twice for hands-free. Use English, Chinese, Spanish or a mix.
+- **Talk or type.** Hold **Right Command** to speak or press it twice for hands-free. Use English, Chinese, Spanish or a mix. [Experimental GPT-Live hands-free](docs/setup.md#experimental-gpt-live-hands-free) can take real actions on complete instructions while you are still speaking.
 - **Read and answer.** Ask it to summarize a page. It scrolls, takes notes and shows the answer on screen.
 - **Change course.** Speak or type a correction while it works. Press **Esc** to take over immediately.
 

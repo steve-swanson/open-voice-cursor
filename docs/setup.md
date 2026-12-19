@@ -26,9 +26,9 @@ The three commands are in the [README](../README.md#build-from-source). Building
 
 **To speak a task**, hold **Right Command**, speak, and let go. The microphone is open only while you hold the key, and letting go ends the sentence. The first time, macOS asks for microphone access: allow it, then hold the key again. A tap does nothing, and Right Command still works in shortcuts, which drop what you were saying.
 
-For **hands-free**, press Right Command twice, or choose the microphone button in the capsule or **Talk** in the menu bar. The microphone then stays open, everything it hears streams to OpenAI, and OpenAI hears where each sentence ends, so a short pause in the middle of one does not cut it. Holding the key does nothing more. The same button or double press, or **Stop Talking** in the menu bar, turns it off. Every session starts with hands-free off.
+For **hands-free**, press Right Command twice, or choose the microphone button in the capsule or **Talk** in the menu bar. The microphone stays open and continuously streams audio to OpenAI. **GPT-Transcribe (Standard)** waits for the end of each sentence. Holding the key while hands-free is on does nothing more. The same button or double press, or **Stop Talking** in the menu bar, turns it off. Every session starts with hands-free off.
 
-The capsule shows **Listening** while you speak and **Transcribing** while your words are turned into text. Speech is streamed to OpenAI Realtime transcription, which detects the language, so you can speak or type in English, Chinese, Spanish or a mix. The languages and keyboards set up on your Mac and the names of open apps go with it as hints, so app names are easier to get right. The interface is in English. A running task stops its input as soon as you start speaking. Open Voice Cursor plans and acts only once your sentence is complete. When no words were heard, the task goes on by itself from a new picture.
+The capsule shows **Listening** while you speak and **Transcribing** while your words are turned into text. Speech is streamed to OpenAI Realtime transcription, which detects the language, so you can speak or type in English, Chinese, Spanish or a mix. The languages and keyboards set up on your Mac and the names of open apps go with it as hints, so app names are easier to get right. The interface is in English. In Standard hands-free and hold-to-talk, a running task suspends input when you start speaking. Open Voice Cursor plans and acts only once your sentence is complete. When no words were heard, the task goes on by itself from a new picture.
 
 If another app already uses Right Command, choose **Change** next to **Talk Key** in **Settings…** and press the key you want: the right Command, Option, Control or Shift, or the left Option or Control. It works at once and is remembered.
 
@@ -39,9 +39,9 @@ The task, the microphone and the session end separately:
 | Take over | Press **Esc**. Input stops at once and the task pauses with what it has done. Clicking, dragging, scrolling, typing in another app and moving the mouse do not pause it. **Esc** also drops a sentence you are still saying. |
 | Go on after taking over | **Continue**. Open Voice Cursor looks at the screen as it is now and does not repeat what it already sent. |
 | Add to or correct a task | The keyboard button, now **Add to task**, pauses it while you type. Or hold **Right Command** and say it. |
-| Stop a task by button | **Stop** in the menu bar. The task is over, the microphone and session stay. |
-| Stop a task by voice or text | Say or type it in your own words. Input pauses as soon as you start speaking. Ending the task takes a reply from the model, which tells stopping the work from pressing a Cancel button. Use **Esc** or **Stop** when it must not depend on that. |
-| Turn hands-free off | The microphone button, Right Command twice or **Stop Talking** in the menu bar. The microphone closes at once; a sentence you were saying is still carried out, except words begun in about the last half second, which OpenAI has not yet recognized as speech. It stays off until you turn it on again. |
+| Stop a task by button | **Stop** in the menu bar. The task ends. With GPT-Live, Stop also closes the stream and discards pending instructions. Execute stays open. |
+| Stop a task by voice or text | Say or type it in your own words. In Standard hands-free or hold-to-talk, input pauses as soon as you start speaking. In GPT-Live, the boundary model must recognize the cancellation first. The model distinguishes stopping the work from pressing a Cancel button. Use **Esc** or **Stop** when it must not depend on that. |
+| Turn hands-free off | The microphone button, Right Command twice or **Stop Talking** in the menu bar. Standard closes the microphone and finishes transcribing the sentence it was already hearing. GPT-Live stops the current instruction and drops pending speech. Hands-free stays off until you turn it on again. |
 | Turn Execute off | **End Session**. |
 | Try faster replies | With GPT-6.1 Terra, set [**Effort**](setup.md#reasoning-effort) under **Connect a Model** in **Settings…** to `none`. It skips reasoning and may make more mistakes. |
 
@@ -49,11 +49,22 @@ Ask about what is on the screen, such as "Summarize this page", and the answer a
 
 **Done** means that a picture taken after the last step, or the text field itself, showed the result. Otherwise the status under the capsule says **No Action**, **Not Verified**, **Question**, or **Failed** and why. Only **Done** goes away by itself, after 2 seconds. The final look only looks: it never sends input.
 
+## Experimental GPT-Live hands-free
+
+With **OpenAI** selected, open **Settings… → Hands-Free Speech** before starting Execute. **GPT-Transcribe (Standard)** waits for a complete sentence. **GPT-Live 1.2 without Decisions** checks for complete independent instructions as speech arrives. **GPT-Live 1.2 with Decisions** adds hints that can trigger an earlier check. Either Live option can start real actions while you are still speaking. Incorrect actions and corrections cannot recall input already sent to macOS.
+
+1. Choose a Live mode. Execute still needs Screen Recording and Accessibility. Choose **Start Now**, then move the mouse or press a key so the takeover listener sees you. Allow Microphone when prompted. Your OpenAI key needs access to GPT-Live 1.2, the Responses boundary model and your planning model.
+2. From an idle session, press Right Command twice or use **Talk**. Wait for **Connecting GPT-Live** to give way to **Listening**. The microphone continuously streams to OpenAI while Live Talk is on. A single talk-key hold keeps the current stream and does not interrupt the task.
+3. For a disposable test, open a browser window with an empty tab and no forms. Say in one flow, at a normal pace, “Open a blank tab, then open another blank tab, then switch to the previous tab, then switch to the last tab, then close the current blank tab.” Watch for the first action while later instructions are still being spoken. Timing varies with transcription, boundary checks, the planner, and screen verification.
+4. Press **Esc** to drop pending speech and pause any active task, or **Stop** to end it. Opening the task field also closes Live Talk and drops pending speech. A failure ends the stream and requires a deliberate **Talk** to try again. For rollback, choose **End Session**, switch to **GPT-Transcribe (Standard)** in **Settings…**, and choose **Start Now** again.
+
+The classifier gets the transcript and recent speech context via OpenAI Responses (`gpt-5.6-luna`, storage off). GPT-Live, classification, and optional Decisions can add cost. Pending unclassified words expire once the oldest has waited 20 seconds, even as subsequent words arrive. Each new instruction has its own age. Both pending text and accumulated ignored speech have a 16 KiB cap. These limits apply to pending words, while listening can continue as instructions are resolved. An incomplete ending is dropped. Ambiguous requests, names and dictation can still be split incorrectly or require more speech before the model acts. Silence and audio levels by themselves do not hold or stop execution.
+
 ## Known limits
 
 - **Hands-free hears the room.** With music, a video or other people talking nearby, it can still take their words for an instruction; use the talk key there.
 - **A keychain prompt after each rebuild.** A build signed without an Apple team identity, as with `CODESIGN_IDENTITY=-`, counts as a new app to the keychain. Once you have saved a key, macOS asks for your login keychain password at the first launch after a rebuild, and Open Voice Cursor shows no window until you answer. **Always Allow** stops the prompt for that build.
-- **Voice needs more models.** The talk key uses `gpt-live-transcribe` and hands-free `gpt-transcribe`, which **Check Model** does not test. Your OpenAI key needs access to it as well as to the task model. Typed tasks work without it.
+- **Voice needs more models.** The talk key uses `gpt-live-transcribe` and Standard hands-free uses `gpt-transcribe`. Check Model tests the planning model. GPT-Live, its classifier and voice access are established when you use those features. Typed tasks work without it.
 
 ## Everyday controls
 
@@ -151,7 +162,7 @@ Turning Screen Recording or Accessibility off ends Execute. Turning it on again 
 
 ## Task History and diagnostics
 
-Choose **Task History…** from the menu-bar cursor icon to inspect recent tasks. Each row shows the date, duration, time to first real input, and how the task ended. Open a row to inspect its step timeline. Tasks from older versions may still show previews and approvals.
+Choose **Task History…** from the menu-bar cursor icon to inspect recent tasks. Each row shows the date, duration, time into the task when real input first occurred, and how the task ended. A GPT-Live task starts after its words reach the planner, so the row excludes time from the first spoken sound to word delivery. Open a row to inspect its step timeline. Tasks from older versions may still show previews and approvals.
 
 To report a slow or failed task, choose **Export This Task…** and attach the exported file yourself. The export contains that single task only.
 
