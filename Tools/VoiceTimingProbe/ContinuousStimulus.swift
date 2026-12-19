@@ -25,8 +25,10 @@ enum BrowserStep: Int, CaseIterable, Sendable {
     }
 
     // Fixed stimulus labels for scoring and the offline planner. Live voice and planning receive the original words.
+    static func words(in text: String) -> [Substring] { text.lowercased().split { !$0.isLetter && !$0.isNumber } }
+
     static func labels(in text: String) -> [Self] {
-        let words = text.lowercased().split { !$0.isLetter }
+        let words = words(in: text)
         let labels = allCases.map { ($0, $0.label.split(separator: " ")) }
         return words.indices.compactMap { index in
             labels.first { words[index...].starts(with: $0.1) }?.0

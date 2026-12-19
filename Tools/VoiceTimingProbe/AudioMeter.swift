@@ -5,6 +5,9 @@ import Providers
 final class AudioMeter: TranscriptionSocket, @unchecked Sendable {
     struct Snapshot {
         var bytes = 0
+        var attemptedBytes = 0
+        var frames = 0
+        var attemptedFrames = 0
         var lag: Duration = .zero
     }
 
@@ -23,13 +26,21 @@ final class AudioMeter: TranscriptionSocket, @unchecked Sendable {
     var snapshot: Snapshot { lock.withLock { count } }
 
     func send(_ text: String) async throws {
-        try await socket.send(text)
-        let at = ContinuousClock.now
         guard let origin = pair.timing?.origin,
               let event = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: String],
               event["type"] == appendType, let base64 = event["audio"],
-              let pcm = Data(base64Encoded: base64) else { return }
+              let pcm = Data(base64Encoded: base64) else {
+            try await socket.send(text)
+            return
+        }
         lock.withLock {
+            count.attemptedFrames += 1
+            count.attemptedBytes += pcm.count
+        }
+        try await socket.send(text)
+        let at = ContinuousClock.now
+        lock.withLock {
+            count.frames += 1
             count.bytes += pcm.count
             let deadline = origin + PairedAudio.duration(bytes: count.bytes)
             count.lag = max(count.lag, deadline.duration(to: at))

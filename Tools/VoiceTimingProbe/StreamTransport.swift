@@ -1,7 +1,7 @@
 import Foundation
 import Providers
 
-private struct ProbeInbox: Sendable {
+struct ProbeInbox: Sendable {
     private let messages: AsyncStream<String>
     private let out: AsyncStream<String>.Continuation
 
@@ -47,6 +47,8 @@ final class ScriptedTranscription: TranscriptionSocket, @unchecked Sendable {
             let detected = start + min(Signal.bytesPerSecond * 180 / 1000, (end - start) / 3)
             if !speaking, bytes >= detected {
                 try inbox.push(["type": "input_audio_buffer.speech_started", "item_id": id])
+                try inbox.push(["type": "conversation.item.input_audio_transcription.delta", "item_id": id,
+                                "delta": String(steps[next].speech.prefix(while: { !$0.isWhitespace }))])
                 speaking = true
             }
             guard speaking, bytes >= end else { return }
@@ -67,7 +69,7 @@ final class ScriptedTranscription: TranscriptionSocket, @unchecked Sendable {
 /// Same Responses connection boundary in both modes. Live mode permits exactly one response.create and
 /// never falls back to HTTPS. The fake answers only labels present in LiveBrain's assembled request.
 final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
-    private let socket: ResponsesSocket?
+    private let socket: (any ResponsesChannel)?
     private let inbox = ProbeInbox()
     private let observer: StreamObserver
     private let lock = NSLock()
@@ -75,8 +77,12 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
     private var number = 0
     private var closed = false
 
-    init(key: String?, observer: StreamObserver) throws {
-        self.socket = try key.map { try ResponsesSocket(apiKey: $0) }
+    convenience init(key: String?, observer: StreamObserver) throws {
+        try self.init(socket: key.map { try ResponsesSocket(apiKey: $0) }, observer: observer)
+    }
+
+    init(socket: (any ResponsesChannel)?, observer: StreamObserver) {
+        self.socket = socket
         self.observer = observer
     }
 
@@ -97,13 +103,13 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
             throw ProviderError.invalidResponse("Unexpected planner request.")
         }
         let input = request["input"] as? [[String: Any]] ?? []
-        let labels = input.compactMap { message -> String? in
-            guard message["role"] as? String == "user", let body = message["content"] as? String,
-                  body.hasPrefix("Instruction: ") || body.hasPrefix("New words from the user: ") else { return nil }
-            return body
-        }.flatMap { BrowserStep.labels(in: $0) }
+        let labels = Self.currentLabels(in: input)
         let response = try lock.withLock {
-            guard !closed, number < (socket == nil ? 24 : 1) else { throw ProviderError.cancelled }
+            if socket != nil, number == 1 {
+                observer.plannerCapped()
+                throw ProviderError.cancelled
+            }
+            guard !closed, number < 24 else { throw ProviderError.cancelled }
             number += 1
             observer.request(labels)
             return "probe-\(number)"
@@ -117,12 +123,22 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
             return
         }
 
-        let completed = observer.evidence.completed
-        let commands = BrowserStep.allCases.filter { labels.contains($0) && !completed.contains($0) }.flatMap(\.commands)
+        let commands = labels.flatMap(\.commands)
         try inbox.push(["type": "response.output_text.delta", "stream_id": lane, "item_id": response,
                         "content_index": 0, "delta": (commands + ["done", ""]).joined(separator: "\n")])
         try inbox.push(["type": "response.completed", "stream_id": lane, "response": ["id": response]])
         observer.sent()
+    }
+
+    /// Current instructions are the trailing run of instruction messages before the current screen.
+    /// Earlier history and verification prompts cannot supply commands. Preserve per-message order and repeats.
+    static func currentLabels(in input: [[String: Any]]) -> [BrowserStep] {
+        let history = input.last?["content"] is [[String: Any]] ? input.dropLast() : input[...]
+        let latest = history.reversed().prefix { message in
+            guard message["role"] as? String == "user", let body = message["content"] as? String else { return false }
+            return body.hasPrefix("Instruction: ") || body.hasPrefix("New words from the user: ")
+        }
+        return latest.reversed().flatMap { BrowserStep.labels(in: $0["content"] as? String ?? "") }
     }
 
     func receive() async throws -> String {

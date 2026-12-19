@@ -19,16 +19,46 @@ This experiment measures one synthetic positive scenario on the running Mac and 
 
 ## Five-clause execution timing
 
+Run both gap conditions offline with the same Swift toolchain used to build the app.
+
 ```sh
-env -u OPENAI_API_KEY -u SKYSTEER_LIVE_OPENAI swift run VoiceTimingProbe --check-stream
+env -u OPENAI_API_KEY -u SKYSTEER_LIVE_OPENAI -u SKYSTEER_LIVE_SMOKE swift run VoiceTimingProbe --check-stream --mode all --gap-ms 0
+env -u OPENAI_API_KEY -u SKYSTEER_LIVE_OPENAI -u SKYSTEER_LIVE_SMOKE swift run VoiceTimingProbe --check-stream --mode all --gap-ms 500
 ```
 
-`--check-stream` drives production hands-free VoiceInput and LiveBrain with scripted transcription and a deterministic Responses planner. It verifies delivery of all five labels through the real executor to an inert input sink, including an early new-tab post. The fixture explicitly scripts the clause boundaries. This check measures the local wiring and does not predict when OpenAI will return a transcript.
+The probe renders the same five clauses once and replays the same 24 kHz mono PCM16 in each selected mode and trial. The clauses ask to open a new tab, go to Google, reload, zoom in once, and return to the previous tab. The default gap is 0 ms. Both gaps use the same rendering, clause boundaries, and four seconds of trailing silence.
 
-For billable baseline trials, supply `OPENAI_API_KEY` in the process environment and run `swift run VoiceTimingProbe --live-stream`. This streams the same synthetic speech to the app's hands-free `gpt-transcribe` connection. The five clauses ask to open a new tab, go to Google, reload, zoom in once, and return to the previous tab. Each clause is synthesized and trimmed in memory. The default plays the clauses back to back, followed by four seconds of silence. Use `--gap-ms 500` to insert 500 ms between each pair. Use `--trials N` for 1–20 repetitions of the same rendered PCM. A trial usually takes under 30 seconds, plus connection setup.
+| Mode | Voice path |
+| --- | --- |
+| `baseline` | Production hands-free `VoiceInput` and final speech tickets. The billable condition retains the original first-input configuration. |
+| `live` | Production `ContinuousVoiceInput` with GPT-Live transcript deltas and timed boundary checks. |
+| `decisions` | The same continuous provider with Decisions enabled to advance eligible checks. The boundary classifier still has to return a valid instruction. |
+| `all` | A fresh session for each of the three rows. |
 
-- The default `--planner openai` sends one request at most over the production Responses WebSocket with the app's default model, reasoning effort and tier. There is no HTTPS fallback, warm-up, or paid retry. It closes the planner at the first inert input post, with a deadline of eight seconds from request handoff. It scores the first post as expected if it opens the new tab. Transcription continues through the stimulus even if the planner has ended.
-- `--planner deterministic` uses live transcription and scripted Responses output. It emits commands for fixture labels present in the assembled planner request, so it can demonstrate all five steps when baseline transcription delivers the words. The real executor still makes the posting decision. This measures progression with a fast planner fixture.
-- The browser image, desktop, and input sink exist entirely in memory. The sink counts input posts and never forwards them to the OS. The probe writes no session content or traces. The paid mode sends synthetic PCM to transcription and, with the OpenAI planner, sends the resulting instruction and synthetic browser image to Responses.
-- All event times are local monotonic milliseconds from the scheduled end of clause one. `starts_ms` and `ends_ms` come from sample offsets. Event arrays use `label@ms`, with labels numbered 1–5 in spoken order, `+` for combined labels, `_` for an unclassified event, and `!` for a refused delivery. A dash means unobserved. `requests` records Responses send attempts and `sends` counts local send completions. `posts` measures the actual sink call. Navigation counts as a completed step only after the inert address entry and Return.
-- Compute medians from observed per-trial values and retain the attempted-trial denominator and missing, combined, unexpected, and early counts. `audio_ok` requires all bytes locally sent, zero queue drops, and at most 50 ms of pacing slip. `first_post_during_later_clause` excludes the inserted gaps. `steps_before_speech_end` counts completed steps by the end of the final spoken clause. These are first-input and delivery measurements on a static screen, with no evidence of browser state changes or VAD accuracy on natural speech.
+The offline check defaults to `all`. Scripted sockets feed the real providers. The baseline fixture splits clauses into separate finals, and the GPT-Live fixture emits partial words and completed clause prefixes, with synthetic Decisions when the trigger is present. A fixture classifier proposes complete prefixes to the production validator. The check requires all five single-label deliveries and completed steps while input remains open, with full PCM accounting and at least one post before the end of the speech. This measures local wiring. The fixture determines when transcription and classification become available.
+
+### Billable runs
+
+Supply `OPENAI_API_KEY` in the process environment. `--live-stream` defaults to `--mode baseline --planner openai --gap-ms 0 --trials 1`. `--trials N` accepts 1–20 repetitions **per selected mode**. The following example uses live voice and classification with a deterministic planner to observe all five steps.
+
+```sh
+swift run VoiceTimingProbe --live-stream --mode all --planner deterministic --gap-ms 500 --trials 1
+```
+
+- `--planner openai` admits at most one billable Responses planner request per trial over the production WebSocket with the app's default model, effort and tier. It closes that connection at the first inert post, or eight seconds after request handoff if no post occurs. The probe allows zero sends when startup or instruction delivery fails. There is no paid retry, warm-up or HTTPS fallback. This measures first-input latency. The planner cap can end the incremental task and cause later gate refusals while voice detection continues.
+- `--planner deterministic` uses only the current instructions in the assembled planner request. It emits matching fixture commands in order, including repeats, and answers verification turns with `done`. LiveBrain still parses and gates each command. Use this planner to measure five-step progression with live voice. It makes no paid planner calls.
+- Live and Decisions modes use the production boundary classifier, which can make up to 48 additional billable HTTPS Responses requests per trial. The budget applies independently of the planner. Decisions may also fire provider-side on transcript deltas. The continuous provider exposes boundary timings and outcomes, without direct Decisions correlation metrics.
+- The probe sends only the fixed synthetic audio, its derived text and, for the OpenAI planner, a synthetic browser frame and fixture context. Desktop and input are inert and in memory. Output contains timing, fixture label IDs, counts and fixed reason codes. The probe writes no recordings or traces.
+- Startup waits up to seven seconds in baseline and nine seconds in the continuous modes. After the PCM tail, baseline observes for 1.5 seconds and the continuous modes observe for up to eight seconds. An admitted planner request can extend that deadline to its own eight-second limit. Closing fences callbacks and posts. The continuous transport has a two-second close deadline after abort.
+
+### Reading a trial
+
+All timestamps are local monotonic milliseconds relative to the scheduled end of clause one. `starts_ms` and `ends_ms` come from PCM sample offsets. Negative times precede the end of clause one. A dash means the event or value is unavailable.
+
+- `first_word_delta_ms` is the first word-bearing partial observed from the voice path. `boundaries` logs each classifier handoff as `ordinal/transcript-byte-offset@request-ms>outcome@result-ms`. `unresolved` means no result was observed by the trial cutoff. `classifier_calls` counts calls admitted to the classifier, including any whose response was fenced.
+- `deliveries` records voice detections as `label/kind@ms`, with `!` marking a gate refusal. Labels 1–5 identify the fixed clauses. `+` indicates multiple labels and `_` an unmatched event. `noncanonical_deliveries` counts normalized word sequences that differ from the corresponding full fixture clauses. Genuine transcription wording differences can count here.
+- `incremental` lists `sequence:accepted-ms/request-ms/handoff-ms`, using the earliest production mark at each stage. The request mark precedes transport handoff. `requests` records each Responses transport send attempt admitted by the probe and `sends` counts local completions. `posts` records each actual inert sink call. Google navigation completes only when the fixture address entry is followed by Return.
+- `steps_before_speech_end` counts distinct completed labels before the end of clause five, including inserted gaps. `steps_during_later_clauses` excludes the gaps. `five_while_open` requires all five completion labels in order, without repeats, early labels or extra posts. The fifth clause cannot be complete before the speech ends. A result may therefore count four steps before speech end and five while input remains open.
+- Compare detected, accepted and posted labels separately. `audio_ok` requires all expected bytes to complete local sends, zero queue drops and at most 50 ms of pacing slip. It does not measure provider receipt. Keep the attempted-trial denominator, report missing and unmeasurable trials, and calculate medians from observed values.
+
+The static browser frame cannot establish that a real browser changed state. This positive fixture does not establish natural-speech segmentation accuracy or false-positive rates. Compare the two continuous modes with the same gap and planner, and use repeated trials before drawing latency conclusions.
