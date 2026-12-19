@@ -88,6 +88,8 @@ public struct Sent: Sendable {
         let session: IncrementalSession
         var queued: [IncrementalWord] = []
         var completed: [String] = []
+        /// The superseded run's outcomes belong only to its queued correction.
+        var correction: Ledger?
     }
     private var incremental: IncrementalStream?
     private var incrementalActive: (session: IncrementalSession, run: Int, sequence: Int)?
@@ -187,7 +189,7 @@ public struct Sent: Sendable {
     /// stream and retain only the returned token. A paused task still needs a deliberate Continue or replacement.
     package func beginIncremental(from ticket: Int) -> IncrementalSession? {
         do { try (executor.sink as? any PreparedInputSink)?.checkListening() } catch { return nil }
-        guard loop != nil, !taskOpen, interrupted == nil,
+        guard loop != nil, !taskOpen, interrupted == nil, incremental == nil,
               let session = gate.beginIncremental(from: ticket) else { return nil }
         incremental = IncrementalStream(session: session)
         return session
@@ -195,6 +197,7 @@ public struct Sent: Sendable {
 
     /// Deliver ordered semantic events on MainActor. False means the event was rejected. Never retry with a fresh
     /// token. A bridge can revoke synchronously through LiveGate, then deliver stopTask with the returned ticket.
+    /// Ordinary speech holds replace this stream, even for noise. Opt-in audio must deliver only semantic events here.
     @discardableResult
     package func receiveIncremental(_ event: IncrementalInstruction, session: IncrementalSession) -> Bool {
         guard incremental?.session == session, gate.isCurrent(session) else { return false }
@@ -210,7 +213,8 @@ public struct Sent: Sendable {
             if taskOpen, !taskEnded {
                 // The old command may still be reporting a partial post. Let it update the ledger before reuse.
                 pending.removeAll()
-                keep("The user corrected this instruction. Follow the correction.")
+                incremental?.correction = ledger
+                interrupted = nil
                 stopRequested = true
                 replan("words")
                 running?.cancel()
@@ -243,13 +247,13 @@ public struct Sent: Sendable {
 
     private func startNextIncremental() -> Bool {
         guard let stream = incremental else { return false }
-        guard gate.isCurrent(stream.session) else {
-            incremental = nil
-            return false
-        }
         guard let word = stream.queued.first,
               let ticket = gate.advanceIncremental(stream.session, accept: true) else { return false }
         incremental?.queued.removeFirst()
+        if let correction = stream.correction, !correction.instructions.isEmpty {
+            interrupted = (correction, "The user corrected this instruction. Follow the correction.")
+        }
+        incremental?.correction = nil
         incrementalActive = (stream.session, ticket, word.sequence)
         (run, heardAt, speaking) = (ticket, ticket, false)
         pending = [Words(utterance: ticket, text: word.text, at: word.at)]
@@ -259,10 +263,13 @@ public struct Sent: Sendable {
     }
 
     /// A regular input path has already moved the gate and can now replace queued or running semantic input.
-    private func replaceIncremental() {
-        guard incremental != nil else { return }
-        incremental = nil
-        if incrementalActive != nil, !taskEnded { stopTask(.superseded, advance: false) }
+    private func replaceIncremental(_ reason: Rejection = .superseded) {
+        guard let stream = incremental else { return }
+        if (incrementalActive != nil && !taskEnded) || stream.correction != nil {
+            stopTask(reason, advance: false)
+        } else {
+            incremental = nil
+        }
     }
 
     /// Typed text, or a voice transcript that is already final.
@@ -277,7 +284,7 @@ public struct Sent: Sendable {
     public func continueTask() {
         if let session = incremental?.session {
             gate.revokeIncremental(session)
-            replaceIncremental()
+            replaceIncremental(.cancelled)
         }
         if interrupted == nil, !taskOpen, !gate.isWorking {
             return onEvent(LabEvent(.stopped, run: gate.ticket, reason: .noInstruction, note: Rejection.noInstruction.text))
@@ -370,6 +377,10 @@ public struct Sent: Sendable {
     public func reportDropped(_ reason: Rejection, sent: Sent? = nil) {
         logDropped(sent, reason)
         guard !taskOpen else { return }
+        reportIdleStop(reason)
+    }
+
+    private func reportIdleStop(_ reason: Rejection) {
         // A pause can be continued only when there is something to go on with.
         let reason = reason.isPause && interrupted == nil ? .cancelled : reason
         onEvent(LabEvent(.stopped, run: gate.ticket, reason: reason, note: reason.text))
@@ -416,7 +427,7 @@ public struct Sent: Sendable {
     /// the gate and passes that ticket, so a late call cannot hold anything newer.
     public func holdForSpeech(ticket: Int) {
         guard gate.isCurrent(ticket) else { return }
-        replaceIncremental()
+        replaceIncremental(.cancelled)
         speaking = true
         guard taskOpen, !stopRequested else {
             socket?.open()
@@ -432,7 +443,7 @@ public struct Sent: Sendable {
     /// Without an open task nothing happens, and a paused task stays paused.
     public func resumeAfterNoise(ticket: Int) {
         guard gate.isCurrent(ticket) else { return }
-        replaceIncremental()
+        replaceIncremental(.cancelled)
         speaking = false
         // Also words of an earlier sentence that still wait here are open to takeover from now on.
         guard taskOpen, !stopRequested, gate.goOn(ticket, with: heardAt) else { return }
@@ -452,6 +463,7 @@ public struct Sent: Sendable {
         if let ticket, reason != .listeningLost,
            heardAt > ticket || (!advance && incremental.map { gate.isCurrent($0.session) } == true) { return }
         if advance { gate.advance(stop: true) }
+        let droppedCorrection = incremental?.correction != nil
         incremental = nil
         // Words that came in after an earlier stop and have no task yet.
         if stopRequested { pending.forEach { logDropped($0.sent, reason) } }
@@ -460,7 +472,8 @@ public struct Sent: Sendable {
         guard taskOpen, !stopRequested else {
             // Without the monitor no later task can act either, so this is worth saying even when idle.
             // Words that were dropped before they became a task were the user's doing, and should not just vanish.
-            if reason == .listeningLost || (reason.isTakeover && !taskOpen) { reportDropped(reason) }
+            if droppedCorrection { reportIdleStop(reason) }
+            else if reason == .listeningLost || (reason.isTakeover && !taskOpen) { reportDropped(reason) }
             // Stop is final, also for work that was only interrupted.
             if !reason.isPause, reason != .listeningLost { interrupted = nil }
             return
@@ -613,6 +626,12 @@ public struct Sent: Sendable {
                 try await task()
             } catch is CancellationError {
             } catch { fail(error) }
+            // A gate revocation fences posts immediately. The bridge still owns the reason and whether the
+            // task may Continue. Keep the run open until its MainActor callback or session shutdown.
+            while waitingForIncrementalBridge, !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            if incremental?.correction != nil { incremental?.correction = ledger }
             closeTask("replaced")
             stopRequested = false
             // Words that came in while the last task was ending start the next one.
@@ -632,8 +651,9 @@ public struct Sent: Sendable {
 
     /// A failure of the old plan must not end the run that newer words just started.
     private func fail(_ error: Error) {
-        guard pending.isEmpty, !stopRequested else { return }
-        if incrementalWasRevoked() { return }
+        guard !stopRequested, !incrementalWasRevoked() else { return }
+        // A screen can stall before the first request consumes this run's instruction.
+        guard pending.isEmpty || (pending.count == 1 && pending.first?.utterance == incrementalActive?.run) else { return }
         let rejection = error as? Rejection
         keep(rejection?.text ?? "The connection to the model failed.")
         end(run, LabEvent(.failed, run: run, reason: rejection ?? .modelFailed, note: rejection?.text ?? Self.failure(error)?.hint),
@@ -654,12 +674,14 @@ public struct Sent: Sendable {
         readerTask?.cancel()
     }
 
-    /// The bridge moves the gate before its stop reaches MainActor. Keep only the active ledger in case
-    /// the user explicitly continues after that stop.
+    private var waitingForIncrementalBridge: Bool {
+        guard let stream = incremental else { return false }
+        return (!taskEnded || stream.correction != nil) && !gate.isCurrent(stream.session)
+    }
+
     private func incrementalWasRevoked() -> Bool {
-        guard let active = incrementalActive, !stopRequested, !gate.isCurrent(active.run) else { return false }
-        keep(Rejection.superseded.text)
-        return true
+        guard let active = incrementalActive, !stopRequested else { return false }
+        return !gate.isCurrent(active.run)
     }
 
     private func task() async throws {
@@ -696,19 +718,20 @@ public struct Sent: Sendable {
             turns += 1
             try Task.checkCancellation()
             var frame: LiveFrame?
+            let switchingApps = !first && executor.hasSwitchedApp(in: turnCount)
             // While the user is speaking nothing runs; the words that follow decide what happens. Both can also
             // begin while the screen settles, so a picture is sent only when neither did.
             repeat {
                 while mustHold { try await Task.sleep(nanoseconds: 10_000_000) }
                 if stopRequested { break }
                 // After a switch to another app the picture counts once its window has stopped moving.
-                frame = if !first, executor.hasSwitchedApp(in: turnCount) { await frames.still() }
-                    else if let lookAt { await frames.settled(at: lookAt, after: click) } else { frames.latest }
+                frame = if switchingApps { await frames.still() }
+                    else if let lookAt { await frames.settled(at: lookAt, after: click, requireFresh: active != nil) } else { frames.latest }
             } while mustHold
             if stopRequested { break }
             if incrementalWasRevoked() { return }
             guard let frame else { throw Rejection.streamStalled }
-            if active != nil, let lookAt, frame.capturedAt < lookAt, frames.checkedAt < lookAt {
+            if active != nil, switchingApps, let lookAt, frame.capturedAt < lookAt, frames.checkedAt < lookAt {
                 throw Rejection.streamStalled
             }
             // Real input that could not be posted is not worth a request or a screenshot. Posting checks again.
@@ -1291,6 +1314,8 @@ public struct Sent: Sendable {
 
     /// Each run gets at most one terminal event.
     private func end(_ run: Int, _ event: LabEvent, failure: String? = nil, incrementalSuccess: Bool = false) {
+        // A bridge revocation may win just as the reply ends. Its stop callback owns the terminal event in that case.
+        if incrementalWasRevoked() { return }
         // A task opened by the end of an earlier sentence still has the run of the task before it, which has ended.
         let outcome: String
         switch event.kind {
@@ -1301,20 +1326,22 @@ public struct Sent: Sendable {
         case .failed: outcome = "failed"
         default: outcome = "stopped"
         }
-        closeTask(outcome, reason: event.reason, failure: failure, note: event.note)
         if let active = incrementalActive, active.run == run,
            incremental?.session == active.session, !stopRequested {
-            if incrementalSuccess, gate.isCurrent(active.run) {
+            if incrementalSuccess {
+                guard gate.isCurrent(active.run) else { return }
                 let instruction = String((ledger.instructions.last ?? "").prefix(500))
                 let result = String((event.note ?? outcome).prefix(300))
                 let summary = "Earlier instruction: \(instruction)\nOutcome: \(result)\n" + String(ledger.actionSummary.prefix(800))
                 let completed = (incremental?.completed ?? []) + [summary]
                 incremental?.completed = Array(completed.suffix(5))
             } else {
-                gate.revokeIncremental(active.session)
+                guard gate.revokeIncremental(active.session) != nil else { return }
                 incremental = nil
+                if pending.first?.utterance == active.run { pending.removeFirst() }
             }
         }
+        closeTask(outcome, reason: event.reason, failure: failure, note: event.note)
         guard ended.insert(run).inserted else { return }
         onEvent(event)
     }

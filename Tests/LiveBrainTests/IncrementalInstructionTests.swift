@@ -17,9 +17,27 @@ import SkySteerCore
         var all: [[String]] { lock.withLock { inputs } }
     }
 
-    private func arm(frames: FakeFrames, sink: any InputSink, events: Collector, desktop: FakeDesktop? = nil,
+    private final class LaggingFrames: LiveFrameSource, @unchecked Sendable {
+        private let lock = NSLock()
+        private var frame = makeFrame(id: 1, signature: [UInt8](repeating: 100, count: Signature.columns * Signature.rows))
+        private var checked: Double?
+        var latest: LiveFrame? { lock.withLock { frame } }
+        var checkedAt: Double { lock.withLock { checked ?? nowMs() } }
+        func freezeClock() { lock.withLock { checked = nowMs() } }
+        func showClickResult() {
+            lock.withLock {
+                frame = makeFrame(id: 2, fill: 200, signature: [UInt8](repeating: 200, count: Signature.columns * Signature.rows),
+                                  capturedAt: nowMs())
+                checked = frame.capturedAt + 0.1
+            }
+        }
+        func resumeClock() { lock.withLock { checked = nil } }
+    }
+
+    private func arm(frames: LiveFrameSource, sink: any InputSink, events: Collector, desktop: FakeDesktop? = nil,
+                     options: LiveOptions = LiveOptions(),
                      reader: @escaping LiveReader) throws -> (LiveBrain, IncrementalSession) {
-        let brain = LiveBrain(options: LiveOptions(), key: "", frames: frames, desktop: desktop ?? FakeDesktop(), sink: sink,
+        let brain = LiveBrain(options: options, key: "", frames: frames, desktop: desktop ?? FakeDesktop(), sink: sink,
                               log: nil, onEvent: events.add, reader: reader)
         brain.start()
         return (brain, try XCTUnwrap(brain.beginIncremental(from: brain.gate.ticket)))
@@ -276,5 +294,119 @@ import SkySteerCore
         let resumed = try XCTUnwrap(requests.all.last)
         XCTAssertTrue(resumed.contains { $0.contains("Sent to the Mac: #1 click") && $0.contains("Never repeat") })
         XCTAssertFalse(requests.all.flatMap { $0 }.contains { $0.contains("Select the queued sample") })
+    }
+
+    func testEarlyClickResultIsFreshWithLaggingCaptureClock() async throws {
+        let frames = LaggingFrames(), sink = RecordingSink(), events = Collector(), calls = Counter()
+        var options = LiveOptions()
+        options.settle = 500
+        let (brain, session) = try arm(frames: frames, sink: sink, events: events, options: options) { _, _, _, line in
+            switch calls.next() {
+            case 1: line("click 20 40")
+            case 2:
+                frames.resumeClock()
+                line("done")
+            case 3: line("click 60 40")
+            default: line("done")
+            }
+        }
+        defer { brain.shutdown() }
+        brain.onIncrementalTiming = {
+            if $0.stage == .inputHandoff, $0.sequence == 1 { frames.freezeClock() }
+        }
+        XCTAssertTrue(brain.receiveIncremental(.append("Open the sample"), session: session))
+        XCTAssertTrue(brain.receiveIncremental(.append("Open the next sample"), session: session))
+        let posted = await waitUntil { events.kinds().contains(.posted) }
+        XCTAssertTrue(posted)
+        frames.showClickResult()
+        let done = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(done)
+        XCTAssertEqual(sink.actions, [.click(CGPoint(x: 20, y: 40), count: 1), .click(CGPoint(x: 60, y: 40), count: 1)])
+        XCTAssertEqual(events.events.filter { $0.kind == .request }.map(\.frameID), [1, 2, 2, 2])
+    }
+
+    func testStaleInitialScreenStillCannotStartPlanning() async throws {
+        let frames = LaggingFrames(), sink = RecordingSink(), events = Collector(), calls = Counter()
+        frames.freezeClock()
+        let (brain, session) = try arm(frames: frames, sink: sink, events: events) { _, _, _, line in
+            _ = calls.next()
+            line("click 60 40")
+        }
+        defer { brain.shutdown() }
+        XCTAssertTrue(brain.receiveIncremental(.append("Open the sample"), session: session))
+        let idle = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(events.events.last?.reason, .streamStalled)
+        XCTAssertEqual(calls.count, 0)
+        XCTAssertTrue(sink.actions.isEmpty)
+    }
+
+    func testReplyAfterGateRevocationWaitsForBridgeStop() async throws {
+        // Nil represents an ordinary speech hold arriving without any words yet.
+        for reason: Rejection? in [.cancelled, .speechLost, .takeoverEscape, nil] {
+            let (reply, release) = AsyncStream<Void>.makeStream()
+            let sink = RecordingSink(), events = Collector(), started = Counter(), yielded = Counter()
+            let (brain, session) = try arm(frames: FakeFrames(makeFrame(id: 1)), sink: sink, events: events) { _, _, _, line in
+                _ = started.next()
+                for await _ in reply { break }
+                line("click 60 40")
+                line("done")
+                _ = yielded.next()
+                if reason == .speechLost { throw URLError(.timedOut) }
+            }
+            defer { release.finish(); brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Open the sample"), session: session))
+            XCTAssertTrue(brain.receiveIncremental(.append("Open the next sample"), session: session))
+            let waiting = await waitUntil { started.count == 1 }
+            XCTAssertTrue(waiting)
+            let ticket: Int
+            switch reason {
+            case .takeoverEscape: ticket = try XCTUnwrap(brain.gate.takeOver(escape: true))
+            case nil: ticket = brain.gate.advance(held: true)
+            default: ticket = try XCTUnwrap(brain.gate.revokeIncremental(session))
+            }
+            release.yield()
+            let delivered = await waitUntil { yielded.count == 1 }
+            XCTAssertTrue(delivered)
+            let endedEarly = await waitUntil(0.05) { !brain.isTaskOpen }
+            XCTAssertFalse(endedEarly, reason?.rawValue ?? "ordinary speech")
+            XCTAssertTrue(sink.actions.isEmpty)
+            if let reason {
+                brain.stopTask(reason, advance: false, ticket: ticket)
+            } else {
+                brain.holdForSpeech(ticket: ticket)
+                brain.resumeAfterNoise(ticket: try XCTUnwrap(brain.gate.release(holding: ticket)))
+            }
+            let idle = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(idle)
+            let stopped = reason ?? .cancelled
+            XCTAssertEqual(events.events.filter { $0.kind == .stopped }.map(\.reason), [stopped])
+            XCTAssertEqual(brain.canContinue, stopped.isPause)
+            XCTAssertEqual(started.count, 1)
+            if !stopped.isPause { XCTAssertNotNil(brain.beginIncremental(from: brain.gate.ticket)) }
+        }
+    }
+
+    func testEscapeBetweenCorrectionAndNextRunCannotResumeSupersededInstruction() async throws {
+        let sink = RecordingSink(), events = Collector(), requests = Requests()
+        let (brain, session) = try arm(frames: FakeFrames(makeFrame(id: 1)), sink: sink, events: events) { request, _, _, line in
+            _ = requests.add(request)
+            line("click 20 40")
+            line("wait 2000")
+        }
+        defer { brain.shutdown() }
+        XCTAssertTrue(brain.receiveIncremental(.append("Open the first sample"), session: session))
+        let waiting = await waitUntil { events.events.contains { $0.kind == .command && $0.verb == "wait" } }
+        XCTAssertTrue(waiting)
+        XCTAssertTrue(brain.receiveIncremental(.correct("Open the second sample"), session: session))
+        let ticket = try XCTUnwrap(brain.gate.takeOver(escape: true))
+        brain.stopTask(.takeoverEscape, advance: false, ticket: ticket)
+        let idle = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(idle)
+        XCTAssertFalse(brain.canContinue)
+        brain.continueTask()
+        XCTAssertFalse(brain.isTaskOpen)
+        XCTAssertEqual(requests.all.count, 1)
+        XCTAssertEqual(sink.actions, [.click(CGPoint(x: 20, y: 40), count: 1)])
     }
 }

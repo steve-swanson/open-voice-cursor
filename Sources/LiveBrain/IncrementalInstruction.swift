@@ -14,7 +14,13 @@ package enum IncrementalInstruction: Sendable {
 }
 
 package struct IncrementalTiming: Sendable {
-    package enum Stage: Sendable { case accepted, plannerRequest, inputHandoff }
+    package enum Stage: Sendable {
+        case accepted
+        /// Each planner turn, including verification. Use the earliest timestamp per sequence for initial latency.
+        case plannerRequest
+        /// First real post of each command that hands off input. Use the earliest per sequence for first input latency.
+        case inputHandoff
+    }
     package let stage: Stage
     package let sequence: Int
     /// Milliseconds on the same monotonic clock as the LiveBrain trace.
