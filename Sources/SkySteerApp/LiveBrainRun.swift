@@ -266,6 +266,10 @@ final class GatedContinuousAudio: AudioSource {
         self.makeContinuousVoice = makeContinuousVoice
         self.mayUseMicrophone = mayUseMicrophone
         self.onContinuousLevel = onContinuousLevel
+        brain.onIncrementalNeedsFreshSpeech = { [weak self] session in
+            guard let talk = self?.continuousTalk, talk.session == session else { return }
+            talk.input?.requireFreshInstruction()
+        }
     }
 
     var inputTicket: Int? { brain.gate.ticket }

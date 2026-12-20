@@ -8,6 +8,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Live Talk shows why a target could not be found, accepts a spoken clarification, and keeps listening after a double-click or Finder Open shortcut brings up a safe window with an unverified result. The capsule keeps the outcome visible alongside microphone notices. Fresh instructions can run after the previous plan and its pending follow-ons are dropped.
 - Live Talk gives delayed results a short window to appear, with up to two read-only checks before showing **Not Verified**. Queued instructions stay in order when the result is confirmed.
 - Live Talk can recover from a changed target, window, or focus in the same app by replanning from a fresh screen. Earlier input stays recorded and later confirmed instructions keep their order.
 - Minimal delay can keep listening after an idle fragment expires. The capsule shows when it is waiting for the existing transcript item to close and asks you to repeat speech from that item. A later instruction must be independently confirmed.

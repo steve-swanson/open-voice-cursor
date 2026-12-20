@@ -122,6 +122,160 @@ import XCTest
         await trial.close(connection)
     }
 
+    func testUnavailableTargetLeavesNoteAndAcceptsFreshSpeechWithoutReopeningMic() async throws {
+        let trial = await makeTrial(.live)
+        let note = "I couldn't find the requested sample. The first sample is visible."
+        trial.planner.script = [["finish unavailable " + note, "click 20 50"], ["click 60 50"], ["done"]]
+        try await trial.startTalk()
+        let voice = try XCTUnwrap(trial.connections.first)
+        let unavailable = "Select the missing sample."
+        voice.delta(1, unavailable)
+        await until { await voice.boundary.pending == unavailable }
+        await voice.boundary.answer(.append, unavailable)
+        await until { trial.app.hud.detail == note || !trial.app.talking }
+        let app = trial.app
+        let presentation = HUDPresentation.make(
+            hud: app.hud, mode: app.mode, starting: app.starting, talking: app.talking, holding: app.holding,
+            talkPending: app.talkPending, microphoneRefused: false, continuousTalk: app.continuousTalk,
+            isRecording: app.isRecording, notice: app.notice, talkHint: app.talkHint, talkKeyName: app.talkKey.name,
+            typing: false, answerOpen: false, canContinue: app.canContinue, hovered: nil
+        )
+        XCTAssertEqual(presentation.bubble, .status(label: "Not Completed", detail: note, tone: .warning, action: nil))
+        XCTAssertTrue(presentation.microphoneActive)
+        XCTAssertTrue(trial.sink.actions.isEmpty)
+        XCTAssertFalse(app.canContinue)
+        XCTAssertFalse(voice.socket.closed)
+        guard app.talking else { return }
+        let followUp = " Select the first sample."
+        voice.delta(2, followUp)
+        await until { await voice.boundary.pending == followUp }
+        await voice.boundary.answer(.append, followUp)
+        await until { trial.sink.actions.count == 1 && !trial.brain.isTaskOpen }
+        XCTAssertEqual(trial.sink.actions, [.click(CGPoint(x: 60, y: 50), count: 1)])
+        XCTAssertEqual(trial.connections.count, 1)
+        XCTAssertEqual(voice.audio.starts, 1)
+        XCTAssertTrue(app.talking)
+        app.stop()
+        await trial.close(voice)
+    }
+
+    func testQuestionLeavesTalkOpenForSpokenClarification() async throws {
+        let trial = await makeTrial(.live)
+        let question = "Which of the two matching files should I open?"
+        trial.planner.script = [["ask_user " + question, "click 20 50"], ["click 60 50"], ["key cmd+o"], ["done"]]
+        try await trial.startTalk()
+        let voice = try XCTUnwrap(trial.connections.first)
+        let ambiguous = "Open the sample file."
+        voice.delta(1, ambiguous)
+        await until { await voice.boundary.pending == ambiguous }
+        await voice.boundary.answer(.append, ambiguous)
+        await until { trial.app.hud.phase == .asking || !trial.app.talking }
+        let app = trial.app
+        let presentation = HUDPresentation.make(
+            hud: app.hud, mode: app.mode, starting: app.starting, talking: app.talking, holding: app.holding,
+            talkPending: app.talkPending, microphoneRefused: false, continuousTalk: app.continuousTalk,
+            isRecording: app.isRecording, notice: app.notice, talkHint: app.talkHint, talkKeyName: app.talkKey.name,
+            typing: false, answerOpen: false, canContinue: app.canContinue, hovered: nil
+        )
+        XCTAssertEqual(presentation.bubble, .status(label: "Question", detail: question + " Say the action and target.",
+                                                    tone: .warning, action: .answer))
+        XCTAssertTrue(presentation.microphoneActive)
+        XCTAssertTrue(trial.sink.actions.isEmpty)
+        guard app.talking else { return }
+        let clarification = " I mean open the sample in the second row."
+        voice.delta(2, clarification)
+        await until { await voice.boundary.pending == clarification }
+        await voice.boundary.answer(.correction, clarification)
+        await until { trial.sink.actions.count == 2 && !trial.brain.isTaskOpen }
+        XCTAssertEqual(trial.sink.actions, [.click(CGPoint(x: 60, y: 50), count: 1), .key(try XCTUnwrap(KeyChord("cmd+o")))])
+        XCTAssertTrue(trial.planner.lastInput.contains(question))
+        XCTAssertTrue(trial.planner.lastInput.contains(clarification.trimmingCharacters(in: .whitespaces)))
+        XCTAssertEqual(voice.audio.starts, 1)
+        XCTAssertTrue(app.talking)
+        app.stop()
+        await trial.close(voice)
+    }
+
+    func testUnavailableTargetFencesInFlightSpeechClassification() async throws {
+        let trial = await makeTrial(.live)
+        trial.planner.script = [["wait 450"], ["finish unavailable The requested sample isn't visible."], ["click 60 50"], ["done"]]
+        try await trial.startTalk()
+        let voice = try XCTUnwrap(trial.connections.first)
+        let instruction = "Select the missing sample."
+        let stale = " Activate that selection."
+        let followUp = " Select the first sample."
+        voice.delta(1, instruction)
+        await until { await voice.boundary.pending == instruction }
+        await voice.boundary.answer(.append, instruction)
+        await until { trial.planner.calls == 1 }
+        voice.delta(2, stale)
+        await until { await voice.boundary.pending == stale }
+        await until { trial.app.hud.phase == .targetUnavailable }
+        await voice.boundary.answer(.append, stale)
+        XCTAssertEqual(trial.app.speechBoundaryStatus, .resumed("Still listening. Please repeat the instruction."))
+        XCTAssertTrue(trial.app.talking)
+        XCTAssertTrue(trial.sink.actions.isEmpty)
+
+        voice.delta(3, followUp)
+        await until { await voice.boundary.pending == stale + followUp }
+        await voice.boundary.answer(.freshAppend, stale + followUp)
+        await until { await voice.boundary.pending == stale + followUp }
+        await voice.boundary.answer(.ignore, stale)
+        await until { trial.sink.actions.count == 1 && !trial.brain.isTaskOpen }
+        XCTAssertEqual(trial.sink.actions, [.click(CGPoint(x: 60, y: 50), count: 1)])
+        XCTAssertEqual(trial.events.all.filter { $0.kind == .instruction }.compactMap(\.note), [instruction, followUp])
+        XCTAssertTrue(trial.app.talking)
+        trial.app.stop()
+        await trial.close(voice)
+    }
+
+    func testTerminalDetailStaysVisibleWithSpeechBoundaryAndMicrophoneNotices() {
+        let waiting = "Wait for Still listening, then repeat the full instruction."
+        let resumed = "Still listening. Please repeat the instruction."
+        let disconnected = "The microphone stopped. GPT-Live ended."
+        let outcomes: [(LabEvent, String, HUDBubbleAction?)] = [
+            (LabEvent(.asked, run: 1, note: "Which sample do you mean?"), "Question", .answer),
+            (LabEvent(.finishedUnverified, run: 1, reason: .windowChanged, note: "The result could not be checked."),
+             "Not Verified", nil),
+            (LabEvent(.failed, run: 1, reason: .targetUnavailable, note: "The sample is missing."), "Not Completed", nil)
+        ]
+        for (event, label, action) in outcomes {
+            var hud = HUDState()
+            hud.apply(event)
+            let note = event.note ?? ""
+            func presentation(talking: Bool, boundary: AppModel.SpeechBoundaryStatus? = nil, notice: String? = nil)
+                -> HUDPresentation {
+                HUDPresentation.make(
+                    hud: hud, mode: .live, starting: false, talking: talking, holding: false, talkPending: false,
+                    microphoneRefused: false, continuousTalk: talking, speechBoundaryStatus: boundary,
+                    isRecording: false, notice: notice, talkHint: nil, talkKeyName: "Right Command", typing: false,
+                    answerOpen: false, canContinue: false, hovered: .microphone
+                )
+            }
+
+            let duringWait = presentation(talking: true, boundary: .waiting)
+            XCTAssertTrue(duringWait.microphoneActive)
+            XCTAssertEqual(duringWait.bubble, .status(label: "Waiting for a speech break", detail: note + " " + waiting,
+                                                      tone: .accent, action: nil))
+            let afterWait = presentation(talking: true, boundary: .resumed(resumed))
+            XCTAssertTrue(afterWait.microphoneActive)
+            XCTAssertEqual(afterWait.bubble, .status(label: label, detail: note + " " + resumed, tone: .warning, action: action))
+            let afterDisconnect = presentation(talking: false, notice: disconnected)
+            XCTAssertFalse(afterDisconnect.microphoneActive)
+            XCTAssertEqual(afterDisconnect.bubble,
+                           .status(label: label, detail: note + " " + disconnected, tone: .warning, action: action))
+        }
+    }
+
+    func testMonitorLossKeepsRecoveryStepsAlongsideTheTerminalExplanation() {
+        var hud = HUDState()
+        let reason = Rejection.listeningLost
+        let explanation = "The instruction needs clarification. Check the screen before trying again. GPT-Live ended."
+        hud.apply(LabEvent(.stopped, run: 1, reason: reason, note: reason.text + " " + explanation))
+        XCTAssertEqual(hud.phase, .failed)
+        XCTAssertEqual(hud.detail, reason.userText + " " + explanation)
+    }
+
     func testLateResultKeepsMinimalDelayTalkAndItsMicrophoneOpenWithPreparationEnabled() async throws {
         let screen = ResultScreen()
         let trial = await makeTrial(.minimalDelay, prepare: true, screen: screen)
@@ -240,7 +394,7 @@ import XCTest
                 canContinue: app.canContinue, hovered: .microphone
             ).bubble
         }
-        XCTAssertEqual(bubble(), .status(label: "Waiting for a speech break", detail: "You may need to repeat your instruction.",
+        XCTAssertEqual(bubble(), .status(label: "Waiting for a speech break", detail: "Wait for Still listening, then repeat the full instruction.",
                                            tone: .accent, action: nil))
         trial.preparation.complete()
         await voice.boundary.answer(.append, fragment)
@@ -352,6 +506,7 @@ import XCTest
         await until { trial.preparations.contains(.finished) }
         XCTAssertEqual(trial.sink.actions.count, 0)
         XCTAssertEqual(trial.planner.calls, 0)
+        await until { await voice.boundary.pending == phrase }
         await voice.boundary.answer(.append, phrase)
         await until { trial.sink.actions.count == 1 }
         XCTAssertEqual(trial.sink.actions, [.key(try XCTUnwrap(KeyChord("cmd+t")))])

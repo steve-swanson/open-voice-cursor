@@ -121,4 +121,24 @@ import XCTest
         let on = try draw(model, "recording-on")
         XCTAssertEqual(on, off, "recording dot sits on the Viki icon without growing the pill")
     }
+
+    func testDrawsUnavailableTargetWhileLiveTalkKeepsListening() async throws {
+        let backend = FakeBackend(grants: .executeAndTalk)
+        backend.savedHandsFreeSpeechMode = HandsFreeSpeechMode.live.rawValue
+        let model = await connectedModel(backend)
+        await model.startExecute()
+        await model.toggleTalk()
+        try XCTUnwrap(backend.runs.last?.continuousStatuses.last)(.ready)
+        await drainMain()
+        let listening = try draw(model, "live-listening")
+        let note = "I couldn't find the requested sample. The first sample is visible."
+        model.receive(LabEvent(.failed, run: 1, reason: .targetUnavailable, note: note), generation: model.generation)
+        XCTAssertTrue(model.talking)
+        XCTAssertEqual(model.hud.title, "Not Completed")
+        XCTAssertEqual(model.hud.detail, note)
+        XCTAssertFalse(model.canContinue)
+        let terminal = try draw(model, "live-target-unavailable")
+        XCTAssertGreaterThan(terminal.height, listening.height)
+        model.endSession()
+    }
 }

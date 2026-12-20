@@ -59,7 +59,8 @@ enum LiveAPI {
     }
 
     static func body(options: LiveOptions, history: [[String: Any]], words: [String: Any]?, frame: LiveFrame,
-                     focus: String = "", detail: FrameDetail? = nil, notes: String? = nil, earlier: [EarlierScreen] = []) -> [String: Any] {
+                     focus: String = "", detail: FrameDetail? = nil, notes: String? = nil, earlier: [EarlierScreen] = [],
+                     incremental: Bool = false) -> [String: Any] {
         let size = frame.geometry.pixels
         var content: [[String: Any]] = [
             ["type": "input_text", "text": "Current screen, \(Int(size.width)) x \(Int(size.height)) pixels:" + focus],
@@ -80,7 +81,8 @@ enum LiveAPI {
                  ["type": "input_image", "image_url": screen.dataURL, "detail": "high"]]
             }])
         }
-        var body: [String: Any] = ["model": options.model, "stream": true, "store": false, "instructions": LivePrompt.instructions,
+        var body: [String: Any] = ["model": options.model, "stream": true, "store": false,
+                                   "instructions": incremental ? LivePrompt.incrementalInstructions : LivePrompt.instructions,
                                    "input": memory + history + [words, screen].compactMap { $0 }, "reasoning": ["effort": options.effort]]
         // Check Model has already found out whether this host takes the tier for this model.
         if !TierMemory.isUnsupported(TierMemory.key(host: URL(string: options.baseURL)?.host, model: options.model)) {

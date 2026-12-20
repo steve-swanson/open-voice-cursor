@@ -8,6 +8,7 @@ import SkySteerCore
         private let lock = NSLock()
         private var inputs: [[String]] = []
         private var images: [[String]] = []
+        private var instructions: [String] = []
         func add(_ request: URLRequest) -> [String] {
             let body = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as? [String: Any]
             let messages = body?["input"] as? [[String: Any]] ?? []
@@ -16,11 +17,13 @@ import SkySteerCore
             lock.withLock {
                 inputs.append(text)
                 images.append(urls)
+                instructions.append(body?["instructions"] as? String ?? "")
             }
             return text
         }
         var all: [[String]] { lock.withLock { inputs } }
         var imageURLs: [[String]] { lock.withLock { images } }
+        var prompts: [String] { lock.withLock { instructions } }
     }
 
     private final class LaggingFrames: LiveFrameSource, @unchecked Sendable {
@@ -531,15 +534,14 @@ import SkySteerCore
         }
     }
 
-    func testClarificationTransportErrorAndUnsafeInputAbortTheQueue() async throws {
-        for mode in ["clarification", "transport", "invalidCommand", "secureField"] {
+    func testTransportErrorAndUnsafeInputAbortTheQueue() async throws {
+        for mode in ["transport", "invalidCommand", "secureField"] {
             let sink = RecordingSink(), events = Collector(), requests = Requests(), desktop = FakeDesktop()
             desktop.secureInput = mode == "secureField"
             let (brain, session) = try arm(frames: FakeFrames(makeFrame(id: 1)), sink: sink, events: events, desktop: desktop) {
                 request, _, _, line in
                 _ = requests.add(request)
                 switch mode {
-                case "clarification": line("ask_user Which sample?")
                 case "transport": throw URLError(.timedOut)
                 case "invalidCommand": line("click nowhere")
                 default: line("type sample value")
@@ -553,7 +555,7 @@ import SkySteerCore
             XCTAssertFalse(brain.receiveIncremental(.append("Select a late sample"), session: session), mode)
             XCTAssertTrue(sink.actions.isEmpty, mode)
             XCTAssertEqual(requests.all.count, 1, mode)
-            XCTAssertEqual(events.events.last?.kind, mode == "clarification" ? .asked : mode == "secureField" ? .stopped : .failed)
+            XCTAssertEqual(events.events.last?.kind, mode == "secureField" ? .stopped : .failed)
         }
     }
 
@@ -619,6 +621,347 @@ import SkySteerCore
         XCTAssertEqual(events.events.filter { $0.kind == .request }.map(\.frameID), [1, 2, 2, 2])
     }
 
+    func testLiveTerminalWithNoWindowOrChangedFocusAcceptsOnlyFreshSpeech() async throws {
+        for (windowPID, changesFocus, changesScreen, command, terminal, expectedNote) in [
+            (nil as Int32?, false, false, "finish unavailable The sample is not visible.", LabEvent.Kind.failed,
+             "The sample is not visible."),
+            (99, false, false, "ask_user Which sample should I open?", .asked, "Which sample should I open?"),
+            (42, true, false, "ask_user Which sample should I open?", .asked, "Which sample should I open?"),
+            (42, true, true, "ask_user Which sample should I open?", .asked, "What action and target did you mean?")
+        ] {
+            let desktop = FakeDesktop(), sink = RecordingSink(), events = Collector(), calls = Counter()
+            desktop.front = (42, "com.apple.finder")
+            desktop.windowList = windowPID.map { [WindowStamp(id: 1, pid: $0, bounds: desktop.display(), isOwn: false)] } ?? []
+            let frames = FakeFrames(Self.resultFrame(1, fill: 100))
+            let (reply, release) = AsyncStream<Void>.makeStream()
+            let (brain, session) = try arm(frames: frames, sink: sink, events: events, desktop: desktop) { _, _, _, line in
+                if calls.next() == 1 {
+                    for await _ in reply { break }
+                    line(command)
+                    line("key return")
+                } else {
+                    line("done")
+                }
+            }
+            defer { release.finish(); brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Open a sample"), session: session))
+            XCTAssertTrue(brain.receiveIncremental(.append("Activate its default control"), session: session))
+            let started = await waitUntil { calls.count == 1 }
+            XCTAssertTrue(started)
+            if changesFocus { desktop.focused = known("Other field", role: "AXTextField") }
+            if changesScreen { frames.latest = Self.resultFrame(2, fill: 180) }
+            release.yield()
+            let idle = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(idle)
+            XCTAssertEqual(events.events.last?.kind, terminal)
+            XCTAssertEqual(events.events.last?.note, expectedNote)
+            XCTAssertTrue(brain.gate.isCurrent(session))
+            if terminal != .asked { XCTAssertFalse(brain.canContinue) }
+            XCTAssertEqual(calls.count, 1)
+            XCTAssertTrue(sink.actions.isEmpty)
+            guard brain.receiveIncremental(.append("Check the current selection"), session: session) else {
+                XCTFail("The stream rejected fresh speech")
+                continue
+            }
+            let completed = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(completed)
+            XCTAssertEqual(events.events.last?.kind, .finishedWithoutAction)
+            XCTAssertEqual(calls.count, 2)
+        }
+    }
+
+    func testDelayedFinderOpenShortcutAcrossAppsAcceptsOnlyFreshSpeech() async throws {
+        for (shortcut, finder, oldKeyInOpenReply, keepsTalk) in [
+            ("cmd+o", true, false, true), ("cmd+o", true, true, true), ("cmd+down", true, false, true),
+            ("cmd+o", false, false, false), ("cmd+p", true, false, false)
+        ] {
+            let frames = FakeFrames(Self.resultFrame(1, fill: 100)), sink = RecordingSink(), events = Collector()
+            let desktop = FakeDesktop(), calls = Counter(), requests = Requests()
+            if finder { desktop.front = (42, "com.apple.finder") }
+            let (openingReply, releaseOpening) = AsyncStream<Void>.makeStream()
+            let (verificationReply, releaseVerification) = AsyncStream<Void>.makeStream()
+            let (brain, session) = try arm(frames: frames, sink: sink, events: events, desktop: desktop) { request, _, _, line in
+                _ = requests.add(request)
+                switch calls.next() {
+                case 1:
+                    line("click 20 40")
+                    line("key " + shortcut)
+                    for await _ in openingReply { break }
+                    if oldKeyInOpenReply { line("key return") }
+                    line("done")
+                case 2 where !oldKeyInOpenReply:
+                    for await _ in verificationReply { break }
+                    line("finish unverified Still opening.")
+                    line("key return")
+                case 2 where oldKeyInOpenReply, 3 where !oldKeyInOpenReply: line("click 60 40")
+                default: line("done")
+                }
+            }
+            defer { releaseOpening.finish(); releaseVerification.finish(); brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Open the selected sample"), session: session))
+            XCTAssertTrue(brain.receiveIncremental(.append("Activate its default control"), session: session))
+            let sent = await waitUntil { sink.actions.count == 2 }
+            XCTAssertTrue(sent)
+            if !oldKeyInOpenReply {
+                frames.latest = Self.resultFrame(2, fill: 150)
+                releaseOpening.yield()
+                let verifying = await waitUntil { calls.count == 2 }
+                XCTAssertTrue(verifying)
+            }
+            desktop.front = (99, "com.example.viewer")
+            desktop.windowList = [WindowStamp(id: 2, pid: 99, bounds: desktop.display(), isOwn: false)]
+            desktop.focused = known("", role: "AXTextField", pid: 99)
+            desktop.targets = [known("Sample control", pid: 99)]
+            frames.latest = Self.resultFrame(3, fill: 200)
+            if oldKeyInOpenReply { releaseOpening.yield() } else { releaseVerification.yield() }
+            let idle = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(idle)
+            XCTAssertEqual(events.events.last?.kind, .finishedUnverified)
+            XCTAssertEqual(events.events.last?.reason, keepsTalk ? .windowChanged : nil)
+            XCTAssertEqual(sink.actions, [.click(CGPoint(x: 20, y: 40), count: 1), .key(try XCTUnwrap(KeyChord(shortcut)))])
+            XCTAssertEqual(brain.canContinue, !keepsTalk)
+            XCTAssertEqual(brain.gate.isCurrent(session), keepsTalk)
+            let requestsBeforeFollowUp = oldKeyInOpenReply ? 1 : 2
+            XCTAssertEqual(calls.count, requestsBeforeFollowUp)
+            if !keepsTalk {
+                XCTAssertFalse(brain.receiveIncremental(.append("Select the sample control"), session: session))
+                continue
+            }
+            guard brain.receiveIncremental(.append("Select the sample control"), session: session) else {
+                XCTFail("The stream rejected fresh speech")
+                continue
+            }
+            let completed = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(completed)
+            XCTAssertEqual(sink.actions.count, 3)
+            XCTAssertEqual(sink.actions.last, .click(CGPoint(x: 60, y: 40), count: 1))
+            XCTAssertEqual(requests.imageURLs[requestsBeforeFollowUp], [try XCTUnwrap(frames.latest?.dataURL)])
+            XCTAssertFalse(requests.all.flatMap { $0 }.contains { $0.contains("Activate its default control") })
+        }
+    }
+
+    func testFinderOpenBoundsTheWaitForTheSameSafeViewer() async throws {
+        for outcome in ["ready", "timeout", "escape", "new speech", "secure", "foreign focus", "another window"] {
+            let frames = FakeFrames(Self.resultFrame(1, fill: 100)), sink = RecordingSink(), events = Collector()
+            let desktop = FakeDesktop(), calls = Counter(), requests = Requests()
+            desktop.front = (42, "com.apple.finder")
+            let (opening, releaseOpening) = AsyncStream<Void>.makeStream()
+            let (verification, releaseVerification) = AsyncStream<Void>.makeStream()
+            let (brain, session) = try arm(frames: frames, sink: sink, events: events, desktop: desktop) { request, _, _, line in
+                _ = requests.add(request)
+                switch calls.next() {
+                case 1:
+                    line("key cmd+o")
+                    for await _ in opening { break }
+                    line("done")
+                case 2:
+                    for await _ in verification { break }
+                    line("finish unverified Still opening.")
+                    line("key return")
+                default: line("done")
+                }
+            }
+            defer { releaseOpening.finish(); releaseVerification.finish(); brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Open the selected sample"), session: session))
+            XCTAssertTrue(brain.receiveIncremental(.append("Activate its default control"), session: session))
+            let sent = await waitUntil { sink.actions.count == 1 }
+            XCTAssertTrue(sent)
+            frames.latest = Self.resultFrame(2, fill: 150)
+            releaseOpening.yield()
+            let verifying = await waitUntil { calls.count == 2 }
+            XCTAssertTrue(verifying)
+
+            desktop.front = (99, "com.example.viewer")
+            desktop.windowList = [WindowStamp(id: 2, pid: 99, bounds: desktop.display(), isOwn: false)]
+            desktop.focused = LiveTarget()
+            var focusReads = 0
+            desktop.onFocus = { focusReads += 1 }
+            let started = nowMs()
+            releaseVerification.yield()
+            let checked = await waitUntil { focusReads > 0 }
+            XCTAssertTrue(checked, outcome)
+            XCTAssertTrue(brain.isTaskOpen, outcome)
+            XCTAssertTrue(brain.gate.isCurrent(session), outcome)
+            switch outcome {
+            case "ready":
+                desktop.focused = known("", role: "AXTextField", pid: 99)
+                let checkedWithoutFrame = await waitUntil { focusReads >= 2 }
+                XCTAssertTrue(checkedWithoutFrame)
+                XCTAssertTrue(brain.isTaskOpen)
+                frames.latest = Self.resultFrame(3, fill: 200)
+            case "escape":
+                let ticket = brain.gate.advance(stop: true)
+                let readsAtRevocation = focusReads
+                try await Task.sleep(for: .milliseconds(80))
+                XCTAssertEqual(focusReads, readsAtRevocation)
+                XCTAssertTrue(brain.isTaskOpen, "The bridge still owns the stop event")
+                XCTAssertFalse(events.kinds().contains(.finishedUnverified))
+                brain.stopTask(.takeoverEscape, advance: false, ticket: ticket)
+            case "new speech":
+                XCTAssertTrue(brain.receiveIncremental(.append("Select another sample"), session: session))
+            case "secure":
+                desktop.secureInput = true
+            case "foreign focus":
+                desktop.focused = known("", role: "AXTextField", pid: 42)
+            case "another window":
+                desktop.windowList = [WindowStamp(id: 3, pid: 99, bounds: desktop.display(), isOwn: false)]
+                desktop.focused = known("", role: "AXTextField", pid: 99)
+                frames.latest = Self.resultFrame(3, fill: 200)
+            default: break
+            }
+            let idle = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(idle, outcome)
+            XCTAssertEqual(sink.actions, [.key(try XCTUnwrap(KeyChord("cmd+o")))], outcome)
+            XCTAssertEqual(calls.count, 2, outcome)
+            XCTAssertEqual(brain.gate.isCurrent(session), outcome == "ready", outcome)
+            switch outcome {
+            case "ready":
+                XCTAssertEqual(events.events.last?.kind, .finishedUnverified)
+                XCTAssertEqual(events.events.last?.reason, .windowChanged)
+                XCTAssertFalse(brain.canContinue)
+                if brain.receiveIncremental(.append("Check the current selection"), session: session) {
+                    let completed = await waitUntil { !brain.isTaskOpen }
+                    XCTAssertTrue(completed)
+                    XCTAssertEqual(requests.imageURLs.last, [try XCTUnwrap(frames.latest?.dataURL)])
+                    XCTAssertFalse(requests.all.flatMap { $0 }.contains { $0.contains("Activate its default control") })
+                } else { XCTFail("The stream rejected fresh speech") }
+            case "timeout":
+                XCTAssertGreaterThanOrEqual(nowMs() - started, 550)
+                XCTAssertLessThan(nowMs() - started, 1_250)
+                XCTAssertEqual(events.events.last?.kind, .finishedUnverified)
+            case "escape":
+                XCTAssertLessThan(nowMs() - started, 550)
+                XCTAssertEqual(events.events.last?.reason, .takeoverEscape)
+            default:
+                XCTAssertLessThan(nowMs() - started, 550)
+                XCTAssertNotEqual(events.events.last?.reason, .windowChanged, outcome)
+            }
+        }
+    }
+
+    func testLiveTerminalStopsForSecureFocusOrHeldButtonWithAnExplanation() async throws {
+        for (holdsButton, asksQuestion) in [(false, false), (true, false), (false, true)] {
+            let desktop = FakeDesktop(), sink = RecordingSink(), events = Collector(), calls = Counter()
+            let (reply, release) = AsyncStream<Void>.makeStream()
+            let (brain, session) = try arm(frames: FakeFrames(Self.resultFrame(1, fill: 100)), sink: sink,
+                                          events: events, desktop: desktop) { _, _, _, line in
+                _ = calls.next()
+                if holdsButton { line("hold 20 40") }
+                for await _ in reply { break }
+                line(asksQuestion ? "ask_user Which sample should I open?" : "finish unavailable Only the first sample is visible.")
+                line("key return")
+            }
+            defer { release.finish(); brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Select a sample"), session: session))
+            XCTAssertTrue(brain.receiveIncremental(.append("Activate its default control"), session: session))
+            let ready = await waitUntil { holdsButton ? sink.actions.count == 1 : calls.count == 1 }
+            XCTAssertTrue(ready)
+            if !holdsButton { desktop.secureInput = true }
+            release.yield()
+            let idle = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(idle)
+            let stopped = try XCTUnwrap(events.events.last)
+            XCTAssertEqual(stopped.kind, .stopped)
+            let reason: Rejection = holdsButton ? .invalid : .secureField
+            XCTAssertEqual(stopped.reason, reason)
+            let explanation = holdsButton ? "The reply ended with a mouse button held." : reason.text
+            let fallback = asksQuestion ? "The instruction needs clarification. Check the screen before trying again."
+                : Rejection.targetUnavailable.text
+            XCTAssertEqual(stopped.note, explanation + " " + fallback)
+            let point = CGPoint(x: 20, y: 40)
+            XCTAssertEqual(sink.actions, holdsButton ? [.dragDown(point), .dragUp(point)] : [])
+            XCTAssertEqual(calls.count, 1)
+            XCTAssertFalse(brain.gate.isHolding)
+            XCTAssertFalse(brain.gate.isCurrent(session))
+            XCTAssertFalse(brain.canContinue)
+        }
+    }
+
+    func testUnverifiedDoubleClickAcrossWindowsAcceptsOnlyFreshSpeech() async throws {
+        for destination in ["window", "app", "secure", "old key"] {
+            let frames = FakeFrames(Self.resultFrame(1, fill: 100)), sink = RecordingSink(), events = Collector()
+            let desktop = FakeDesktop(), calls = Counter(), requests = Requests()
+            let (reply, release) = AsyncStream<Void>.makeStream()
+            let (brain, session) = try arm(frames: frames, sink: sink, events: events, desktop: desktop) { request, _, _, line in
+                _ = requests.add(request)
+                switch calls.next() {
+                case 1:
+                    line("click 20 40 double")
+                    for await _ in reply { break }
+                    if destination == "old key" { line("key return") }
+                    line("done")
+                case 2 where destination != "old key": line("finish unverified The result is unclear.")
+                case 2 where destination == "old key", 3 where destination != "old key": line("click 60 40")
+                default: line("done")
+                }
+            }
+            defer { release.finish(); brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Open the sample"), session: session))
+            XCTAssertTrue(brain.receiveIncremental(.append("Activate its default control"), session: session))
+            let sent = await waitUntil { sink.actions.count == 2 }
+            XCTAssertTrue(sent)
+            let pid: Int32 = destination == "app" ? 99 : 42
+            if pid == 99 { desktop.front = (pid, "com.example.other") }
+            desktop.windowList = [WindowStamp(id: 2, pid: pid, bounds: desktop.display(), isOwn: false)]
+            desktop.focused = known("", role: "AXTextField", pid: pid)
+            desktop.targets = [known("Sample control", pid: pid)]
+            desktop.secureInput = destination == "secure"
+            frames.latest = Self.resultFrame(2, fill: 180)
+            release.yield()
+            let idle = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(idle)
+            XCTAssertEqual(events.events.last?.kind, .finishedUnverified)
+            let requestsBeforeFollowUp = destination == "old key" ? 1 : 2
+            XCTAssertEqual(calls.count, requestsBeforeFollowUp)
+            XCTAssertEqual(sink.actions, [.click(CGPoint(x: 20, y: 40), count: 1), .click(CGPoint(x: 20, y: 40), count: 2)])
+            XCTAssertEqual(brain.gate.isCurrent(session), destination != "secure")
+            guard destination != "secure" else { continue }
+            XCTAssertEqual(brain.canContinue, false)
+            XCTAssertTrue(events.events.last?.note?.contains("different window") == true)
+            guard brain.receiveIncremental(.append("Select the sample control"), session: session) else { continue }
+            let done = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(done)
+            XCTAssertEqual(sink.actions.last, .click(CGPoint(x: 60, y: 40), count: 1))
+            XCTAssertEqual(sink.actions.count, 3)
+            XCTAssertEqual(requests.imageURLs[requestsBeforeFollowUp], [frames.latest?.dataURL].compactMap { $0 })
+            XCTAssertFalse(requests.all.flatMap { $0 }.contains { $0.contains("Activate its default control") })
+        }
+    }
+
+    func testConfirmedOpenAppPlansFollowOnFromTheNewApp() async throws {
+        let frames = FakeFrames(Self.resultFrame(1, fill: 100)), sink = RecordingSink(), events = Collector()
+        let desktop = FakeDesktop(), calls = Counter(), requests = Requests()
+        let opened = Self.resultFrame(2, fill: 180)
+        desktop.beforeOpening = {
+            desktop.front = (99, "com.example.other")
+            desktop.windowList = [WindowStamp(id: 2, pid: 99, bounds: desktop.display(), isOwn: false)]
+            desktop.focused = known("", role: "AXTextField", pid: 99)
+            desktop.targets = [known("Sample control", pid: 99)]
+            frames.latest = opened
+        }
+        defer { desktop.beforeOpening = nil }
+        let (brain, session) = try arm(frames: frames, sink: sink, events: events, desktop: desktop) { request, _, _, line in
+            _ = requests.add(request)
+            switch calls.next() {
+            case 1:
+                line("open_app Sample Viewer")
+                line("click 20 40")
+            case 3: line("click 60 40")
+            default: line("done")
+            }
+        }
+        defer { brain.shutdown() }
+        XCTAssertTrue(brain.receiveIncremental(.append("Switch to the viewer"), session: session))
+        XCTAssertTrue(brain.receiveIncremental(.append("Select the sample control"), session: session))
+        let idle = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(desktop.opened, ["Sample Viewer"])
+        XCTAssertEqual(sink.actions, [.click(CGPoint(x: 60, y: 40), count: 1)])
+        XCTAssertEqual(events.events.filter { $0.kind == .request }.map(\.frameID), [1, 2, 2, 2])
+        XCTAssertEqual(requests.imageURLs[2], [opened.dataURL])
+        XCTAssertTrue(brain.gate.isCurrent(session))
+    }
+
     func testStaleClickReplansTheSameInstructionBeforeDrainingTheQueue() async throws {
         let frames = LaggingFrames(), sink = RecordingSink(), events = Collector(), calls = Counter(), requests = Requests()
         let (brain, session) = try arm(frames: frames, sink: sink, events: events) { request, _, _, line in
@@ -658,6 +1001,94 @@ import SkySteerCore
         XCTAssertTrue(recovered.contains("Instruction: Move the view and select the sample"))
         XCTAssertTrue(recovered.contains { $0.contains("key: sent") })
         XCTAssertTrue(recovered.contains { $0.contains("click: not done") })
+    }
+
+    func testUnreadableStaleClickEndsOnlyTheInstructionAndExplainsFromFreshScreen() async throws {
+        let frames = FakeFrames(Self.resultFrame(1, fill: 100)), sink = RecordingSink(), events = Collector()
+        let desktop = FakeDesktop(), calls = Counter(), requests = Requests()
+        desktop.targets = [LiveTarget(), LiveTarget(), LiveTarget()]
+        let update = Self.resultFrame(2, fill: 200)
+        let (brain, session) = try arm(frames: frames, sink: sink, events: events, desktop: desktop) { request, _, _, line in
+            _ = requests.add(request)
+            switch calls.next() {
+            case 1: line("key pagedown")
+            case 2:
+                frames.latest = update
+                line("click 20 40")
+                line("key return")
+            case 3: line("finish unavailable Only the first sample is visible.")
+            case 4: line("click 60 40")
+            default: line("done")
+            }
+        }
+        defer { brain.shutdown() }
+        XCTAssertTrue(brain.receiveIncremental(.append("Select the missing sample"), session: session))
+        XCTAssertTrue(brain.receiveIncremental(.append("Activate that selection"), session: session))
+        let idle = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(events.events.last?.kind, .failed)
+        XCTAssertEqual(events.events.last?.note, "Only the first sample is visible.")
+        XCTAssertEqual(sink.actions, [.key(try XCTUnwrap(KeyChord("pagedown")))])
+        XCTAssertFalse(brain.canContinue)
+        XCTAssertTrue(brain.gate.isCurrent(session))
+        let explanation = try XCTUnwrap(requests.all.dropFirst(2).first)
+        XCTAssertTrue(explanation.contains { $0.contains("Read-only explanation") && $0.contains("Not done: #2 click") })
+        XCTAssertTrue(requests.prompts.first?.contains("finish unavailable <brief explanation>") == true)
+        XCTAssertTrue(requests.prompts.first?.contains("do not claim it is the end") == true)
+        XCTAssertTrue(requests.prompts.first?.contains("Speech can spell out punctuation") == true)
+        XCTAssertTrue(requests.prompts.first?.contains("such as Cmd+O") == true)
+        XCTAssertTrue(requests.prompts.first?.contains("A vague acknowledgement does not identify a target") == true)
+        XCTAssertEqual(requests.imageURLs[2], [update.dataURL])
+        XCTAssertTrue(brain.receiveIncremental(.append("Select the first sample"), session: session))
+        let done = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(done)
+        XCTAssertEqual(sink.actions, [.key(try XCTUnwrap(KeyChord("pagedown"))), .click(CGPoint(x: 60, y: 40), count: 1)])
+        XCTAssertFalse(requests.all.flatMap { $0 }.contains { $0.contains("Activate that selection") })
+        XCTAssertTrue(requests.all[3].contains { $0.contains("Only the first sample is visible.") && $0.contains("Do not repeat earlier input") })
+    }
+
+    func testStaleClickAfterRetryLimitNeverActsOnExplanationReply() async throws {
+        for stop in [nil, Rejection.secureField, .takeoverEscape] {
+            let frames = FakeFrames(Self.resultFrame(1, fill: 100)), sink = RecordingSink(), events = Collector()
+            let desktop = FakeDesktop(), calls = Counter()
+            let (reply, release) = AsyncStream<Void>.makeStream()
+            let (brain, session) = try arm(frames: frames, sink: sink, events: events, desktop: desktop) { _, _, _, line in
+                let call = calls.next()
+                switch call {
+                case 1: line("key pagedown")
+                case 2...4:
+                    frames.latest = Self.resultFrame(call, fill: call.isMultiple(of: 2) ? 200 : 100)
+                    line("click 20 40")
+                default:
+                    for await _ in reply { break }
+                    line("finish unavailable The target is missing.")
+                    line("click 60 40")
+                }
+            }
+            defer { release.finish(); brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Select the sample"), session: session))
+            XCTAssertTrue(brain.receiveIncremental(.append("Activate that selection"), session: session))
+            let explaining = await waitUntil { calls.count == 5 }
+            XCTAssertTrue(explaining)
+            switch stop {
+            case .secureField: desktop.secureInput = true
+            case .takeoverEscape:
+                let ticket = try XCTUnwrap(brain.gate.takeOver(escape: true))
+                brain.stopTask(.takeoverEscape, advance: false, ticket: ticket)
+            default: break
+            }
+            release.yield()
+            let idle = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(idle)
+            XCTAssertEqual(calls.count, 5)
+            XCTAssertEqual(events.events.last?.reason, stop ?? .targetUnavailable)
+            XCTAssertEqual(brain.gate.isCurrent(session), stop == nil)
+            XCTAssertEqual(sink.actions, [.key(try XCTUnwrap(KeyChord("pagedown")))])
+            if stop == nil {
+                XCTAssertEqual(events.events.last?.note, "The screen changed before I could click the target. I couldn't confirm where to click.")
+                XCTAssertFalse(brain.canContinue)
+            }
+        }
     }
 
     func testSameAppWindowChangeAfterTwoKeysKeepsTheQueue() async throws {

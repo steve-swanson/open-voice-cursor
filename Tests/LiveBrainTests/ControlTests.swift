@@ -332,6 +332,36 @@ import SkySteerCore
         }
     }
 
+    func testTalkKeyHoldDuringStalledTextVerificationKeepsTheStandardResult() async throws {
+        let field = try XCTUnwrap(desktop.focused.element)
+        desktop.texts[field] = ""
+        let brain = start([["type one"], ["type two", "done"]], frames: Stalling())
+        defer { desktop.onText = nil; brain.shutdown() }
+        var hold: Int?
+        desktop.onText = {
+            switch self.sink.actions.count {
+            case 1:
+                self.desktop.texts[field] = "one"
+            case 2 where hold == nil:
+                let ticket = brain.gate.advance(held: true)
+                hold = ticket
+                brain.holdForSpeech(ticket: ticket)
+            default: break
+            }
+        }
+
+        brain.submit("Write both samples in the field")
+        let idle = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(ends.map(\.kind), [.finishedUnverified])
+        XCTAssertTrue(brain.canContinue)
+        let ticket = try XCTUnwrap(hold, "The hold must start during field verification")
+        brain.resumeAfterNoise(ticket: try XCTUnwrap(brain.gate.release(holding: ticket)))
+        XCTAssertTrue(brain.canContinue)
+        XCTAssertEqual(server.count, 2)
+        XCTAssertEqual(sink.actions, [.text("one"), .text("two")])
+    }
+
     func testTextFoundInItsOwnFieldNeedsNoOtherLook() async {
         let field = known("", role: "AXTextField"), other = known("", role: "AXTextField")
         for (arrives, expected) in [(field, 1), (other, 2)] {

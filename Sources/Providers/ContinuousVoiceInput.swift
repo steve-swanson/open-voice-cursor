@@ -572,6 +572,25 @@ package final class ContinuousVoiceInput {
             }
             expiredSpeech = .awaitingItemEnd(until: until, heardWords: false)
         }
+        retirePendingChecks()
+        observe(reconciled ? .idleSpeechExpired : .awaitingSpeechBoundary)
+        return true
+    }
+
+    /// Keep the stream open after the planner closes an instruction. Words already pending can provide
+    /// scope for a fresh command, but can no longer authorize input themselves.
+    package func requireFreshInstruction() {
+        if state != .listening || pendingWords.isEmpty { return }
+        if case .awaitingItemEnd = expiredSpeech { return }
+        let needsReceipt = mode == .minimalDelay && minimalItemEnd != endOffset
+        expiredSpeech = needsReceipt
+            ? .awaitingItemEnd(until: ContinuousClock.now.advanced(by: timing.speechBoundaryTimeout), heardWords: true)
+            : .closed(through: endOffset)
+        retirePendingChecks()
+        observe(needsReceipt ? .awaitingSpeechBoundary : .speechBoundaryReconciled(repeatSpeech: true))
+    }
+
+    private func retirePendingChecks() {
         (heldApproval, deferredWordEdgeCheck, recoveryCheck, proposedIgnoreBytes) = (nil, nil, nil, nil)
         (firstUnchecked, decisionDue, waitingOffset, quietCheckedOffset) = (nil, nil, nil, nil)
         resolvedThrough = lastCheckID
@@ -585,8 +604,6 @@ package final class ContinuousVoiceInput {
             flights[id]?.watchdog.cancel()
         }
         clearPreparation()
-        observe(reconciled ? .idleSpeechExpired : .awaitingSpeechBoundary)
-        return true
     }
 
     private var quietCheckDue: ContinuousClock.Instant? {

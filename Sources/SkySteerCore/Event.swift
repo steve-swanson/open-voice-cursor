@@ -15,6 +15,7 @@ public enum Rejection: String, Error, Sendable, Codable, CaseIterable {
     case cancelledByUser
     /// The model cannot go on.
     case stuck
+    case targetUnavailable
     /// The user took over, and with what. Only the kind of input is known here, never where or which key.
     case takeoverEscape, takeoverKey, takeoverClick, takeoverDrag, takeoverScroll
 
@@ -58,6 +59,7 @@ public enum Rejection: String, Error, Sendable, Codable, CaseIterable {
         case .noInstruction: return "There is no complete instruction."
         case .cancelledByUser: return "The user asked to stop."
         case .stuck: return "The model could not go on."
+        case .targetUnavailable: return "The requested target could not be confirmed."
         case .listeningLost: return "Watching for Esc stopped. Check Accessibility before resuming."
         }
     }

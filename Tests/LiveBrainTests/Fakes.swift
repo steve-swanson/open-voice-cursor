@@ -63,7 +63,8 @@ final class RecordingSink: InputSink, @unchecked Sendable {
     var ownsKeyboard = false
     /// What each field holds, for checking typed text.
     var texts: [ElementRef: String] = [:]
-    func text(of field: ElementRef) -> String? { texts[field] }
+    var onText: (() -> Void)?
+    func text(of field: ElementRef) -> String? { onText?(); return texts[field] }
     var running = ["Editor", "Notes"]
     func apps() -> [String] { running }
     var beforeOpening: (() -> Void)?
