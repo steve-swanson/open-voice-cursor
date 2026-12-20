@@ -355,7 +355,7 @@ struct PreferencesCard: View {
                 .font(Theme.caption).foregroundStyle(Theme.textSecondary)
             Text(HandsFreeSpeechMode.live.warning)
                 .font(Theme.caption.weight(.semibold))
-            Text("Decisions can trigger an earlier boundary check. Hold-to-talk and the planning model have their own settings.")
+            Text("Minimal delay can transcribe sooner with lower accuracy. Decisions can trigger an earlier boundary check in GPT-Live 1.2. Hold-to-talk and the planning model have their own settings.")
                 .font(Theme.caption).foregroundStyle(Theme.textSecondary)
             Picker("Hands-Free Speech", selection: Binding(
                 get: { model.handsFreeSpeechMode ?? .transcribe },
@@ -369,6 +369,13 @@ struct PreferencesCard: View {
             .disabled(!model.canChangeHandsFreeSpeechMode)
             .accessibilityLabel("Hands-Free Speech")
             .accessibilityHint("Chooses the OpenAI speech mode for hands-free voice only.")
+            if model.handsFreeSpeechMode?.isContinuous == true {
+                Toggle("Prepare Plans Early", isOn: Binding(get: { model.preparePlansEarly },
+                                                          set: { model.setPreparePlansEarly($0) }))
+                    .disabled(!model.canChangeHandsFreeSpeechMode)
+                Text("During Talk, OpenAI can receive partial words and extra screen images before an instruction is confirmed, even if it never runs. This can add charges. Confirmed actions can happen while you’re still speaking.")
+                    .font(Theme.caption).foregroundStyle(Theme.textSecondary)
+            }
             if !model.canChangeHandsFreeSpeechMode {
                 Text("End the session to change hands-free speech.")
                     .font(Theme.caption).foregroundStyle(Theme.textSecondary)

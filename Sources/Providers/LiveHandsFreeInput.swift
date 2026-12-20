@@ -14,6 +14,7 @@ package struct LiveHandsFreeInput: Sendable {
     package enum Observation: Sendable {
         case ready(ContinuousClock.Instant)
         case transcript(sequence: Int, delta: String, at: ContinuousClock.Instant)
+        case transcriptItemEnded
         case delegation(ContinuousClock.Instant)
         case decision(source: Int, affirmative: Bool, at: ContinuousClock.Instant)
         case rejected(Rejection)

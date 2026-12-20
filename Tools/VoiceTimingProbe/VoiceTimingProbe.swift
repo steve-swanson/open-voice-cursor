@@ -204,6 +204,7 @@ private final class Observations: @unchecked Sendable {
     func observe(_ observation: LiveHandsFreeInput.Observation) {
         lock.withLock {
             switch observation {
+            case .transcriptItemEnded: break
             case .ready(let at):
                 stats.liveReady = at
             case .transcript(let sequence, let delta, let at):

@@ -88,6 +88,10 @@ public struct Sent: Sendable {
         let session: IncrementalSession
         var queued: [IncrementalWord] = []
         var completed: [String] = []
+        var preparationFollowUp: (@MainActor () -> ContinuousVoiceInput.PreparationCandidate?)?
+        var preparationAllowed: (@Sendable () -> Bool)?
+        var preparationPID: Int32?
+        var preparationReady = false
         /// The superseded run's outcomes belong only to its queued correction.
         var correction: Ledger?
     }
@@ -96,6 +100,7 @@ public struct Sent: Sendable {
     private var incrementalSequence = 0
     /// Observation only. The hook runs on MainActor and carries no task content.
     package var onIncrementalTiming: ((IncrementalTiming) -> Void)?
+    private var planPreparation: PlanPreparation?
     private let wake = AsyncStream<Void>.makeStream()
     private var taskOpen = false, stopRequested = false, speaking = false
     /// The ticket of the newest words taken in. A stop from before it is about something older.
@@ -199,16 +204,21 @@ public struct Sent: Sendable {
     /// token. A bridge can revoke synchronously through LiveGate, then deliver stopTask with the returned ticket.
     /// Ordinary speech holds replace this stream, even for noise. Opt-in audio must deliver only semantic events here.
     @discardableResult
-    package func receiveIncremental(_ event: IncrementalInstruction, session: IncrementalSession) -> Bool {
+    package func receiveIncremental(_ event: IncrementalInstruction, session: IncrementalSession,
+                                    offsets: Range<Int>? = nil) -> Bool {
         guard incremental?.session == session, gate.isCurrent(session) else { return false }
         let text: String
         switch event {
         case .append(let instruction):
             guard !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+            if !taskOpen, incremental?.queued.isEmpty == true, interrupted == nil, incremental?.preparationAllowed?() == true {
+                planPreparation?.authorize(sequence: incrementalSequence + 1, text: instruction, offsets: offsets, ticket: gate.ticket)
+            }
             text = instruction
         case .correct(let instruction):
             guard !instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   gate.advanceIncremental(session, accept: false) != nil else { return false }
+            planPreparation?.invalidate()
             incremental?.queued.removeAll()
             if taskOpen, !taskEnded {
                 // The old command may still be reporting a partial post. Let it update the ledger before reuse.
@@ -234,6 +244,115 @@ public struct Sent: Sendable {
         return true
     }
 
+    /// Configure before starting Execute. Only an explicitly armed Talk can use the independent connection.
+    package func enablePlanPreparation(connect: @escaping @Sendable () throws -> any ResponsesChannel,
+                                       prewarm: Bool = false,
+                                       observe: @escaping @MainActor (PlanPreparationEvent) -> Void = { _ in },
+                                       diagnose: (@MainActor (PlanPreparationDiagnostic) -> Void)? = nil) {
+        guard loop == nil, options.provider == .openAI, socket != nil, planPreparation == nil else { return }
+        planPreparation = PlanPreparation(connect: connect, prewarm: prewarm, observe: observe, diagnose: diagnose)
+    }
+
+    @discardableResult
+    package func armPlanPreparation(session: IncrementalSession, allowed: @escaping @Sendable () -> Bool = { true }) -> Bool {
+        guard let planPreparation, incremental?.session == session, gate.isCurrent(session),
+              let generation = preparationRecordingGeneration, allowed() else { return false }
+        let gate = gate, recorder = recorder
+        let current: @Sendable () -> Bool = {
+            gate.isCurrent(session) && allowed() && (recorder == nil || recorder?.preparationGeneration == generation)
+        }
+        incremental?.preparationAllowed = current
+        planPreparation.beginSession(allowed: current)
+        return true
+    }
+
+    @discardableResult
+    package func disarmPlanPreparation(session: IncrementalSession, ifRevoked: Bool = false) -> Bool {
+        guard incremental?.session == session, let allowed = incremental?.preparationAllowed,
+              !ifRevoked || !allowed() else { return false }
+        incremental?.preparationAllowed = nil
+        incremental?.preparationFollowUp = nil
+        planPreparation?.endSession()
+        return true
+    }
+
+    package func setPreparationFollowUp(session: IncrementalSession,
+                                        read: @escaping @MainActor () -> ContinuousVoiceInput.PreparationCandidate?) {
+        guard incremental?.session == session, incremental?.preparationAllowed?() == true else { return }
+        incremental?.preparationFollowUp = read
+    }
+
+    private func prepareFollowUp() {
+        guard let stream = incremental, stream.preparationReady else { return }
+        incremental?.preparationReady = false
+        guard let pid = stream.preparationPID,
+              pid == desktop.frontApp()?.pid, canPrepare(session: stream.session),
+              let candidate = stream.preparationFollowUp?() else { return }
+        offerPlanPreparation(candidate, session: stream.session)
+    }
+
+    package func offerPlanPreparation(_ candidate: ContinuousVoiceInput.PreparationCandidate?, session: IncrementalSession) {
+        guard let planPreparation, incremental?.session == session, gate.isCurrent(session) else { return }
+        guard let candidate, canPrepare(session: session), let allowed = incremental?.preparationAllowed else {
+            return planPreparation.clearCandidates()
+        }
+        let ticket = gate.ticket, gate = gate
+        planPreparation.offer(candidate, snapshot: { [weak self] candidate in
+            guard let self, self.canPrepare(session: session), gate.isCurrent(ticket),
+                  let frame = self.frames.latest, let scene = self.preparationScene(frame),
+                  let recordingGeneration = self.preparationRecordingGeneration else { return nil }
+            guard let message = self.preparationMessage(candidate.text, frame: frame, scene: scene),
+                  message.count <= 768 * 1024 else { return nil }
+            return (candidate, scene, frame.jpeg, message, recordingGeneration, ticket)
+        }, validate: { [weak self] snapshot in
+            guard let self, self.canPrepare(session: session), gate.isCurrent(ticket),
+                  self.preparationRecordingGeneration == snapshot.recordingGeneration,
+                  let frame = self.frames.latest, frame.jpeg == snapshot.jpeg,
+                  self.preparationScene(frame) == snapshot.scene else { return false }
+            return true
+        }, current: {
+            gate.isCurrent(ticket) && allowed()
+        })
+    }
+
+    private var preparationRecordingGeneration: Int? {
+        guard let recorder else { return 0 }
+        return recorder.preparationGeneration
+    }
+
+    private func preparationMessage(_ text: String, frame: LiveFrame, scene: PreparationScene) -> Data? {
+        let context = incrementalHistory() + [["role": "user", "content": "Instruction: " + text]]
+        var request = LiveRequest(options: options, history: context, frame: frame, chain: nil)
+        request.focus = Self.requestFocus(app: scene.app, focus: scene.focus.element)
+        return try? request.message(chain: nil, lane: PlanPreparation.lane, sorted: true)
+    }
+
+    private func canPrepare(session: IncrementalSession) -> Bool {
+        incremental?.session == session && gate.isCurrent(session) && incremental?.queued.isEmpty == true
+            && incremental?.correction == nil && !taskOpen && !stopRequested && !gate.isWorking && !gate.isSpeaking
+            && pending.isEmpty && interrupted == nil && incremental?.preparationAllowed?() == true
+    }
+
+    private func preparationScene(_ frame: LiveFrame) -> PreparationScene? {
+        let checked = max(frames.checkedAt, frame.capturedAt)
+        guard nowMs() - checked <= 250, lastInputAt.map({ checked >= $0 + options.settle }) ?? true,
+              frame.geometry.display == desktop.display(),
+              !frame.jpeg.isEmpty, !desktop.secureInput, !desktop.ownsKeyboard,
+              let sink = executor.sink as? any PreparedInputSink,
+              let front = desktop.frontApp(), let app = front.bundleID, !LiveHardLines.isBlocked(bundleID: app)
+        else { return nil }
+        do { try sink.checkListening() } catch { return nil }
+        let focus = desktop.focus()
+        let windows = desktop.windows()
+        guard focus.element?.pid == front.pid, focus.isPassword != true, !desktop.secureInput,
+              windows.first(where: { !$0.isOwn && $0.layer == 0 && $0.bounds.intersects(frame.geometry.display) })?.pid == front.pid,
+              !windows.contains(where: { $0.bounds.intersects(frame.geometry.display) && LiveHardLines.isBlocked(bundleID: desktop.bundleID(pid: $0.pid)) })
+        else { return nil }
+        // LiveScreen excludes this app. Moving the capsule leaves the captured scene unchanged.
+        // The executor still checks all real windows before posting a command.
+        return PreparationScene(pid: front.pid, app: app, focus: focus, windows: windows.filter { !$0.isOwn }, geometry: frame.geometry)
+    }
+
     private func markIncremental(_ stage: IncrementalTiming.Stage, sequence: Int, at: Double) {
         let name: String
         switch stage {
@@ -254,6 +373,10 @@ public struct Sent: Sendable {
             interrupted = (correction, "The user corrected this instruction. Follow the correction.")
         }
         incremental?.correction = nil
+        if incremental?.preparationFollowUp != nil {
+            incremental?.preparationReady = false
+            incremental?.preparationPID = desktop.frontApp()?.pid
+        }
         incrementalActive = (stream.session, ticket, word.sequence)
         (run, heardAt, speaking) = (ticket, ticket, false)
         pending = [Words(utterance: ticket, text: word.text, at: word.at)]
@@ -265,6 +388,7 @@ public struct Sent: Sendable {
     /// A regular input path has already moved the gate and can now replace queued or running semantic input.
     private func replaceIncremental(_ reason: Rejection = .superseded) {
         guard let stream = incremental else { return }
+        planPreparation?.endSession()
         if (incrementalActive != nil && !taskEnded) || stream.correction != nil {
             stopTask(reason, advance: false)
         } else {
@@ -463,6 +587,7 @@ public struct Sent: Sendable {
         if let ticket, reason != .listeningLost,
            heardAt > ticket || (!advance && incremental.map { gate.isCurrent($0.session) } == true) { return }
         if advance { gate.advance(stop: true) }
+        planPreparation?.endSession()
         let droppedCorrection = incremental?.correction != nil
         incremental = nil
         // Words that came in after an earlier stop and have no task yet.
@@ -633,13 +758,17 @@ public struct Sent: Sendable {
             }
             if incremental?.correction != nil { incremental?.correction = ledger }
             closeTask("replaced")
+            planPreparation?.invalidate()
             stopRequested = false
             // Words that came in while the last task was ending start the next one.
             if pending.isEmpty {
                 taskOpen = false
                 gate.finish(run)
                 incrementalActive = nil
-                if !Task.isCancelled, startNextIncremental() { wake.continuation.yield() }
+                if !Task.isCancelled {
+                    if startNextIncremental() { wake.continuation.yield() }
+                    else { prepareFollowUp() }
+                }
             } else {
                 incrementalActive = nil
                 openTask()
@@ -699,18 +828,21 @@ public struct Sent: Sendable {
         (chain, socketFailed) = (nil, false)
         let active = incrementalActive
         if active != nil {
-            let completed = incremental?.completed ?? []
-            history = completed.isEmpty ? [] : [[
-                "role": "user",
-                "content": "Completed earlier instructions and their outcomes, for reference only. "
-                    + "Work only on the current instruction. Do not repeat earlier input.\n" + completed.joined(separator: "\n\n")
-            ]]
+            history = incrementalHistory()
             if incrementalWasRevoked() { return }
         } else {
             history = Array(history.suffix(12))
         }
         var lookAt = posted ? lastInputAt.map { $0 + options.settle } : nil, click: ClickResult?, first = true, outdated = 0
-        if active != nil {
+        if let active {
+            await planPreparation?.waitIfEligible(sequence: active.sequence) { snapshot in
+                guard gate.isCurrent(active.run), incremental?.preparationAllowed?() == true,
+                      preparationRecordingGeneration == snapshot.recordingGeneration, let frame = frames.latest,
+                      frame.jpeg == snapshot.jpeg, let scene = preparationScene(frame), scene == snapshot.scene
+                else { return false }
+                return preparationMessage(snapshot.candidate.text, frame: frame, scene: scene) == snapshot.message
+            }
+            if stopRequested || incrementalWasRevoked() { return }
             lookAt = max(nowMs(), lastInputAt.map { $0 + options.settle } ?? 0)
         }
         var turns = 0, limit = options.maxTurns
@@ -742,10 +874,11 @@ public struct Sent: Sendable {
             // A capture that has stalled hands out the old picture again. That one shows nothing of what was sent.
             let isNew = lastInputAt.map { frame.capturedAt > $0 || frames.checkedAt >= $0 + options.settle } ?? true
             if isNew { unseen = [] }
-            takeWords(first: first)
+            let firstTurn = first
+            takeWords(first: firstTurn)
             first = false
             compact()
-            let result = try await turn(frame)
+            let result = try await turn(frame, first: firstTurn)
             if incrementalWasRevoked() { return }
             // Reading something long takes a turn per screen; a turn that learned nothing new still counts.
             if wroteNote, let most = options.maxTurns, let now = limit { limit = min(max(most, options.maxTurnsWithNotes), now + 1) }
@@ -809,6 +942,20 @@ public struct Sent: Sendable {
             keep(Rejection.maxTurns.text)
             end(run, LabEvent(.failed, run: run, reason: .maxTurns, note: Rejection.maxTurns.text))
         }
+    }
+
+    private func incrementalHistory() -> [[String: Any]] {
+        let completed = incremental?.completed ?? []
+        return completed.isEmpty ? [] : [[
+            "role": "user",
+            "content": "Completed earlier instructions and their outcomes, for reference only. "
+                + "Work only on the current instruction. Do not repeat earlier input.\n" + completed.joined(separator: "\n\n")
+        ]]
+    }
+
+    private static func requestFocus(app: String?, focus: ElementRef?) -> String {
+        guard let app else { return "" }
+        return " In front: \(app)." + (focus.map { " Keyboard focus: \($0.role)." } ?? "")
     }
 
     static let maxPushbacks = 2
@@ -919,14 +1066,14 @@ public struct Sent: Sendable {
     }
 
     /// `cancelled`: the words say to drop the task.
-    private func turn(_ frame: LiveFrame) async throws -> (ending: Ending?, cancelled: Bool, pacing: Pacing) {
+    private func turn(_ frame: LiveFrame, first: Bool) async throws -> (ending: Ending?, cancelled: Bool, pacing: Pacing) {
         var options = self.options
         options.effort = effort
         let profile = options.profile
         var request = LiveRequest(options: options, history: history, frame: frame, chain: chain)
         chain = nil
         let front = desktop.frontApp(), focus = desktop.focusedElement()
-        if let app = front?.bundleID { request.focus = " In front: \(app)." + (focus.map { " Keyboard focus: \($0.role)." } ?? "") }
+        request.focus = Self.requestFocus(app: front?.bundleID, focus: focus)
         if profile.maxImages > 1, let region = closeUp {
             do {
                 request.detail = try frame.detail(x: region.minX, y: region.minY, width: region.width, height: region.height)
@@ -954,6 +1101,17 @@ public struct Sent: Sendable {
         let turn = turnCount, run = self.run, started = nowMs()
         let incremental = incrementalActive
         if let incremental { markIncremental(.plannerRequest, sequence: incremental.sequence, at: started) }
+        var preparation: [String]?
+        if first, let incremental, let planPreparation {
+            preparation = planPreparation.take(sequence: incremental.sequence, scene: {
+                guard gate.isCurrent(incremental.run), self.incremental?.preparationAllowed?() == true, let latest = frames.latest,
+                      latest.jpeg == frame.jpeg, latest.geometry == frame.geometry else { return nil }
+                return preparationScene(frame)
+            }, request: request, recordingGeneration: preparationRecordingGeneration) { miss in
+                self.log?.planPreparation(miss: miss)
+            }
+        }
+        let preparedLines = preparation
         let received = recorder?.isRecording(taskCount) == true ? ReceivedReply() : nil
         emit(LabEvent(.request, run: run, turn: turn, frameID: frame.id))
         // Reading on its own task keeps arrival times right while a command is still running.
@@ -976,8 +1134,13 @@ public struct Sent: Sendable {
                     }
                 }
                 do {
-                    guard let socket else { throw LiveSocket.Unavailable(reason: "") }
-                    box.chain = try await socket.respond(sending, log: log, onFirst: first, onLine: line)
+                    if let preparedLines {
+                        first()
+                        for text in preparedLines { line(text) }
+                    } else {
+                        guard let socket else { throw LiveSocket.Unavailable(reason: "") }
+                        box.chain = try await socket.respond(sending, log: log, onFirst: first, onLine: line)
+                    }
                 } catch let problem as LiveSocket.Unavailable {
                     if socket != nil {
                         box.fellBack = true
@@ -1335,9 +1498,11 @@ public struct Sent: Sendable {
                 let summary = "Earlier instruction: \(instruction)\nOutcome: \(result)\n" + String(ledger.actionSummary.prefix(800))
                 let completed = (incremental?.completed ?? []) + [summary]
                 incremental?.completed = Array(completed.suffix(5))
+                incremental?.preparationReady = true
             } else {
                 guard gate.revokeIncremental(active.session) != nil else { return }
                 incremental = nil
+                planPreparation?.endSession()
                 if pending.first?.utterance == active.run { pending.removeFirst() }
             }
         }

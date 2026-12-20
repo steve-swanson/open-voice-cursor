@@ -6,8 +6,8 @@ import XCTest
 @testable import SkySteerApp
 
 @MainActor final class ContinuousTalkTests: XCTestCase {
-    func testBothSavedModesSendFiveOrderedInstructionsWhileMicrophoneStaysOpen() async throws {
-        for mode in [HandsFreeSpeechMode.live, .liveWithDecisions] {
+    func testContinuousModesSendFiveOrderedInstructionsWhileMicrophoneStaysOpen() async throws {
+        for mode in [HandsFreeSpeechMode.live, .liveWithDecisions, .minimalDelay] {
             let trial = await makeTrial(mode)
             XCTAssertTrue(trial.connections.isEmpty)
             try await trial.startTalk()
@@ -15,8 +15,13 @@ import XCTest
             let packet = try XCTUnwrap(connection.socket.sentPackets.first)
             let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(packet.utf8)) as? [String: Any])
             let session = try XCTUnwrap(envelope["session"] as? [String: Any])
-            XCTAssertEqual(session["model"] as? String, "gpt-live-1.2")
-            XCTAssertEqual(session["store"] as? Bool, false)
+            if mode == .minimalDelay {
+                XCTAssertEqual(envelope["type"] as? String, "session.update")
+                XCTAssertEqual(session["type"] as? String, "transcription")
+            } else {
+                XCTAssertEqual(session["model"] as? String, "gpt-live-1.2")
+                XCTAssertEqual(session["store"] as? Bool, false)
+            }
             XCTAssertEqual(session["triggers"] != nil, mode == .liveWithDecisions)
 
             let points = [20, 35, 50, 65, 80]
@@ -84,20 +89,23 @@ import XCTest
     }
 
     func testStopDiscardsAnInflightClassificationAndTypedTaskStillWorks() async throws {
-        let trial = await makeTrial(.liveWithDecisions)
-        try await trial.startTalk()
-        let old = try XCTUnwrap(trial.connections.first)
-        old.delta(1, "Select the old sample.")
-        await until { await old.boundary.pending != nil }
-        trial.app.stop()
-        await old.boundary.answer(.append, "Select the old sample.")
-        XCTAssertFalse(trial.app.canContinue)
-        XCTAssertFalse(trial.app.talking)
-        await trial.close(old)
-        XCTAssertEqual(trial.planner.calls, 0)
-        trial.app.submitTask("Open the example")
-        await until { trial.planner.calls == 1 }
-        XCTAssertTrue(trial.planner.lastInput.contains("Open the example"))
+        for mode in [HandsFreeSpeechMode.liveWithDecisions, .minimalDelay] {
+            let trial = await makeTrial(mode)
+            try await trial.startTalk()
+            let old = try XCTUnwrap(trial.connections.first)
+            old.delta(1, "Select the old sample.")
+            await until { await old.boundary.pending != nil }
+            trial.app.stop()
+            old.delta(2, " Stale fixture.")
+            await old.boundary.answer(.append, "Select the old sample.")
+            XCTAssertFalse(trial.app.canContinue)
+            XCTAssertFalse(trial.app.talking)
+            await trial.close(old)
+            XCTAssertEqual(trial.planner.calls, 0)
+            trial.app.submitTask("Open the example")
+            await until { trial.planner.calls == 1 }
+            XCTAssertTrue(trial.planner.lastInput.contains("Open the example"))
+        }
     }
 
     func testNeutralTerminalEndsTalkWithoutAnotherMicrophoneEvent() async throws {
@@ -153,7 +161,7 @@ import XCTest
     }
 
     func testStopWhilePermissionIsPendingNeverOpensTransport() async {
-        let trial = await makeTrial(.live)
+        let trial = await makeTrial(.live, prepare: true)
         trial.backend.holdPermission = .microphone
         let connecting = Task { await trial.app.toggleTalk() }
         await until { trial.backend.isHoldingPermission }
@@ -163,7 +171,80 @@ import XCTest
         await connecting.value
         XCTAssertFalse(trial.app.continuousTalk)
         XCTAssertTrue(trial.connections.isEmpty)
+        XCTAssertEqual(trial.preparation.openings, 0)
         XCTAssertEqual(trial.planner.calls, 0)
+    }
+
+    func testOptedInTalkPreparesOnlyAfterReadyAndPostsOnlyAfterExactConfirmation() async throws {
+        let trial = await makeTrial(.minimalDelay, prepare: true)
+        XCTAssertEqual(trial.preparation.openings, 0)
+        await trial.app.toggleTalk()
+        let voice = try XCTUnwrap(trial.connections.last)
+        await until { !voice.socket.sentTypes.isEmpty }
+        XCTAssertEqual(trial.preparation.openings, 0)
+        voice.ready()
+        await until { trial.app.talking }
+        let phrase = "Open the sample panel."
+        voice.delta(1, phrase)
+        await until { trial.preparation.sends == 1 }
+        XCTAssertFalse(trial.events.kinds.contains(.instruction))
+        trial.preparation.complete()
+        await until { trial.preparations.contains(.finished) }
+        XCTAssertEqual(trial.sink.actions.count, 0)
+        XCTAssertEqual(trial.planner.calls, 0)
+        await voice.boundary.answer(.append, phrase)
+        await until { trial.sink.actions.count == 1 }
+        XCTAssertEqual(trial.sink.actions, [.key(try XCTUnwrap(KeyChord("cmd+t")))])
+        XCTAssertEqual(trial.preparations.filter { $0 == .reused }.count, 1)
+        trial.app.stop()
+        await trial.close(voice)
+    }
+
+    func testMinimalDelayDetachedCommaReusesTheExactPreparedInstruction() async throws {
+        let trial = await makeTrial(.minimalDelay, prepare: true)
+        try await trial.startTalk()
+        let voice = try XCTUnwrap(trial.connections.last)
+        let phrase = "Open the drawing tools"
+        voice.delta(1, phrase)
+        await until { trial.preparation.sends == 1 && voice.offsets.last == phrase.utf8.count }
+        trial.preparation.complete()
+        await until { trial.preparations.contains(.finished) }
+        await voice.boundary.answer(.appendBeforeComma, phrase)
+        await until { voice.boundaryOutcomes.contains(.held) }
+        XCTAssertTrue(trial.sink.actions.isEmpty)
+        voice.delta(2, ",")
+        await until { trial.sink.actions.count == 1 }
+        XCTAssertEqual(trial.events.all.filter { $0.kind == .instruction }.compactMap(\.note), [phrase])
+        XCTAssertEqual(trial.preparations.filter { $0 == .reused }.count, 1)
+        XCTAssertEqual(trial.preparation.sends, 1)
+        trial.app.stop()
+        await trial.close(voice)
+    }
+
+    func testRecordingAndDefaultOffNeverOpenPreparationAndEscapeFencesALateReply() async throws {
+        for (prepare, record) in [(false, false), (true, true), (true, false)] {
+            let trial = await makeTrial(.live, prepare: prepare)
+            trial.app.recording.isOn = record
+            try await trial.startTalk()
+            let voice = try XCTUnwrap(trial.connections.last)
+            let phrase = "Open the next sample."
+            voice.delta(1, phrase)
+            await until { await voice.boundary.pending == phrase }
+            if prepare && !record {
+                await until { trial.preparation.sends == 1 }
+                trial.bridge.stop(Rejection.takeoverEscape.rawValue)
+                trial.deliverBridge()
+                trial.preparation.complete()
+            } else {
+                try await Task.sleep(for: .milliseconds(80))
+                XCTAssertEqual(trial.preparation.openings, 0)
+                trial.app.stop()
+            }
+            await voice.boundary.answer(.append, phrase)
+            await trial.close(voice)
+            XCTAssertTrue(trial.sink.actions.isEmpty)
+            XCTAssertFalse(trial.preparations.contains(.reused))
+        }
     }
 
     func testRevokedMicrophoneDropsPendingSpeechAndDoesNotRestart() async throws {
@@ -233,8 +314,8 @@ import XCTest
     }
 
     private func makeTrial(_ mode: HandsFreeSpeechMode, pendingTimeout: Duration = .seconds(20),
-                           allowHold: Bool = false) async -> Trial {
-        let trial = await Trial(mode, pendingTimeout: pendingTimeout, allowHold: allowHold)
+                           allowHold: Bool = false, prepare: Bool = false) async -> Trial {
+        let trial = await Trial(mode, pendingTimeout: pendingTimeout, allowHold: allowHold, prepare: prepare)
         addTeardownBlock { await trial.run.shutdown() }
         return trial
     }
@@ -258,32 +339,43 @@ import XCTest
         let queue = BridgeQueue()
         let heldTransport = HeldTransport()
         let heldAudio = FakeAudio()
+        let preparation = PreparationTransport()
+        private let preparationMarks = PreparationMarks()
+        var preparations: [PlanPreparationEvent] { preparationMarks.events }
         var connections: [Connection] = []
         var run: LiveBrainRun!
 
-        init(_ mode: HandsFreeSpeechMode, pendingTimeout: Duration, allowHold: Bool) async {
+        init(_ mode: HandsFreeSpeechMode, pendingTimeout: Duration, allowHold: Bool, prepare: Bool) async {
             backend.savedHandsFreeSpeechMode = mode.rawValue
+            backend.preparePlansEarly = prepare
             app = await connectedModel(backend)
             let planner = planner, backend = backend, events = events
             brain = LiveBrain(options: LiveOptions(), key: "fixture", frames: StillScreen(), desktop: PlainDesktop(),
-                              sink: sink, log: nil, onEvent: { [weak backend] event in
+                              sink: PreparedSink(sink: sink), log: nil, onEvent: { [weak backend] event in
                 events.add(event)
                 backend?.callbacks.last?.onEvent(event)
-            }, reader: { request, _, first, line in try await planner.reply(to: request, first: first, line: line) })
+            }, reader: { request, _, first, line in try await planner.reply(to: request, first: first, line: line) },
+                              connect: prepare ? { @Sendable in throw URLError(.cannotConnectToHost) } : nil,
+                              recorder: prepare ? SessionRecorder(toggle: app.recording, folder: "/dev/null", trace: nil) : nil)
+            if prepare {
+                brain.enablePlanPreparation(connect: { [preparation] in preparation.connect() }, prewarm: true,
+                                            observe: { [preparationMarks] in preparationMarks.events.append($0) })
+            }
             brain.start()
             let queue = queue
             bridge = LiveBridge(gate: brain.gate) { queue.add($0) }
             run = LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil,
                                onContinuousLevel: { [weak backend] in backend?.callbacks.last?.onAudioLevel($0) },
-                               makeContinuousVoice: { [weak self] _, decisions, canCapture, observe in
-                let connection = Connection()
+                               makeContinuousVoice: { [weak self] _, mode, canCapture, observe in
+                let connection = Connection(mode: mode)
                 self?.connections.append(connection)
                 let audio = GatedContinuousAudio(audio: connection.audio, canCapture: canCapture)
                 return ContinuousVoiceInput(audio: audio, socket: connection.socket, classifier: connection.boundary,
-                                            decisions: decisions, timing: .init(minimumInterval: .milliseconds(10),
+                                            mode: mode, timing: .init(minimumInterval: .milliseconds(10),
                                                 fallbackDelay: .milliseconds(15), shutdownTimeout: .milliseconds(100),
                                                 pendingSpeechTimeout: pendingTimeout)) { event in
                     if case .metric(.delta(let offset, _, _)) = event { connection.offsets.append(offset) }
+                    if case .metric(.boundaryResult(_, _, let outcome, _)) = event { connection.boundaryOutcomes.append(outcome) }
                     observe(event)
                 }
             }, makeVoice: { [heldTransport, heldAudio] target, _, status in
@@ -319,15 +411,86 @@ import XCTest
         }
     }
 
+    @MainActor private final class PreparationMarks {
+        var events: [PlanPreparationEvent] = []
+    }
+
+    private final class PreparedSink: PreparedInputSink, Sendable {
+        let sink: ListSink
+        init(sink: ListSink) { self.sink = sink }
+        func checkListening() throws {}
+        func prepare(_ action: InputAction) throws -> @Sendable () throws -> Void { { try self.sink.perform(action) } }
+        func perform(_ action: InputAction) throws { try sink.perform(action) }
+    }
+
+    private final class PreparationTransport: @unchecked Sendable {
+        private let lock = NSLock()
+        private var channels: [Channel] = []
+        private var sent: Channel?
+        private var sendCount = 0
+        var openings: Int { lock.withLock { channels.count } }
+        var sends: Int { lock.withLock { sendCount } }
+        func connect() -> Channel {
+            lock.withLock {
+                let channel = Channel(owner: self)
+                channels.append(channel)
+                return channel
+            }
+        }
+        func complete() { lock.withLock { sent }?.complete() }
+
+        final class Channel: ResponsesChannel, @unchecked Sendable {
+            private weak var owner: PreparationTransport?
+            private let pipe = AsyncThrowingStream<String, Error>.makeStream()
+            private var iterator: AsyncThrowingStream<String, Error>.Iterator
+            init(owner: PreparationTransport) {
+                self.owner = owner
+                iterator = pipe.stream.makeAsyncIterator()
+            }
+            func opened() async throws {}
+            func send(_ text: String) async throws {
+                if let owner {
+                    owner.lock.withLock {
+                        owner.sent = self
+                        owner.sendCount += 1
+                    }
+                }
+            }
+            func receive() async throws -> String {
+                guard let event = try await iterator.next() else { throw ProviderError.streamEnded }
+                return event
+            }
+            func complete() {
+                pipe.continuation.yield(#"{"type":"response.output_text.delta","stream_id":"lane-1","item_id":"fixture","content_index":0,"delta":"key cmd+t\ndone\n"}"#)
+                pipe.continuation.yield(#"{"type":"response.completed","stream_id":"lane-1","response":{"id":"fixture","status":"completed"}}"#)
+                pipe.continuation.finish()
+            }
+            func close() { pipe.continuation.finish() }
+        }
+    }
+
     @MainActor private final class Connection {
         let socket = ScriptedSocket()
         let audio = FakeAudio()
         let boundary = Boundary()
+        let mode: ContinuousVoiceInput.TransportMode
         var offsets: [Int] = []
-        func ready() { socket.push(#"{"type":"session.started"}"#) }
+        var boundaryOutcomes: [ContinuousVoiceInput.BoundaryOutcome] = []
+        init(mode: ContinuousVoiceInput.TransportMode) { self.mode = mode }
+        func ready() {
+            if mode == .minimalDelay {
+                socket.push(#"{"type":"session.updated","session":{"type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"gpt-live-transcribe","delay":"minimal"},"turn_detection":null}}}}"#)
+            } else {
+                socket.push(#"{"type":"session.started"}"#)
+            }
+        }
         func delta(_ index: Int, _ text: String) {
-            let packet: [String: Any] = ["type": "session.input_transcript.delta", "event_id": "sample-\(index)",
+            var packet: [String: Any] = ["type": "session.input_transcript.delta", "event_id": "sample-\(index)",
                                          "start_ms": index * 100, "end_ms": index * 100 + 99, "delta": text]
+            if mode == .minimalDelay {
+                packet["type"] = "conversation.item.input_audio_transcription.delta"
+                packet["item_id"] = "fixture"
+            }
             socket.push(String(decoding: try! JSONSerialization.data(withJSONObject: packet), as: UTF8.self))
         }
     }

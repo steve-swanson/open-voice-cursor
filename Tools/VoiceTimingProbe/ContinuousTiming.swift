@@ -54,21 +54,27 @@ private final class ProbeSpeechTarget: SpeechTarget, @unchecked Sendable {
     }
 }
 
-private final class ProbeSink: InputSink, Sendable {
+private final class ProbeSink: PreparedInputSink, Sendable {
     let observer: StreamObserver
     let stopPlanner: (@Sendable () -> Void)?
+    let frame: ProbeFrame
 
-    init(observer: StreamObserver, stopPlanner: (@Sendable () -> Void)?) {
-        (self.observer, self.stopPlanner) = (observer, stopPlanner)
+    init(observer: StreamObserver, stopPlanner: (@Sendable () -> Void)?, frame: ProbeFrame) {
+        (self.observer, self.stopPlanner, self.frame) = (observer, stopPlanner, frame)
     }
 
     func perform(_ action: InputAction) throws {
-        try observer.post(action, limit: stopPlanner == nil ? nil : 1)
+        if let step = try observer.post(action, limit: stopPlanner == nil ? nil : 1) {
+            frame.show(step)
+        }
         if let stopPlanner {
             observer.plannerStoppedAfterPost()
             stopPlanner()
         }
     }
+
+    func checkListening() throws {}
+    func prepare(_ action: InputAction) throws -> @Sendable () throws -> Void { { try self.perform(action) } }
 }
 
 struct ContinuousTrial {
@@ -79,23 +85,25 @@ struct ContinuousTrial {
     let audio: AudioMeter.Snapshot
 
     var offlinePassed: Bool {
+        let steps = stimulus.scenario.steps
         guard let timing = playback.timing, let inputEnded = evidence.inputEnded,
               let first = evidence.posts.first, let last = evidence.posts.last,
               evidence.ready, !evidence.voiceClosed, evidence.reasons.isEmpty,
               evidence.firstWord != nil, evidence.audioOK(playback, audio),
-              evidence.deliveries.map(\.labels) == BrowserStep.allCases.map({ [$0] }),
+              evidence.deliveries.map(\.labels) == steps.map({ [$0] }),
               evidence.deliveries.allSatisfy({ $0.accepted && $0.canonical }),
-              evidence.posts.filter({ $0.kind == "address" }).count == 1,
+              evidence.posts.filter({ $0.kind == "address" }).count == (stimulus.scenario == .short ? 2 : 1),
               evidence.posts.contains(where: { $0.kind == "address_text" }),
               evidence.incompleteAddress == 0,
               StreamEvidence.Score(evidence.posts, stimulus: stimulus, timing: timing).exact,
               first.at < timing.origin + PairedAudio.duration(bytes: stimulus.ends.last!),
               last.at < inputEnded,
-              evidence.requests.first?.labels == [.newTab], evidence.requests.count == evidence.sends else { return false }
+              evidence.requests.first?.labels == [.newTab] || evidence.preparationMarks.contains(where: { $0.0 == .reused }),
+              evidence.requests.count == evidence.sends else { return false }
         if mode == .baseline { return evidence.boundaries.isEmpty && evidence.incremental.isEmpty }
         return evidence.boundaries.count == evidence.classifierCalls
             && evidence.boundaries.allSatisfy { $0.result != nil }
-            && evidence.incremental.keys.sorted() == Array(1...BrowserStep.allCases.count)
+            && evidence.incremental.keys.sorted() == Array(1...steps.count)
             && evidence.incremental.values.allSatisfy { marks in
                 guard let accepted = marks.accepted, let request = marks.request, let handoff = marks.handoff else { return false }
                 return accepted <= request && request <= handoff && handoff < inputEnded
@@ -104,21 +112,28 @@ struct ContinuousTrial {
 
     @MainActor
     static func run(_ stimulus: ContinuousStimulus, frame: ProbeFrame, mode: StreamMode = .baseline,
-                    voiceKey: String?, actualPlanner: Bool, combinedBaselineFinal: Bool = false) async throws -> Self {
+                    voiceKey: String?, actualPlanner: Bool, multiStepPlanner: Bool = false,
+                    combinedBaselineFinal: Bool = false, prepare: Bool = false) async throws -> Self {
         precondition(!actualPlanner || voiceKey != nil)
+        precondition(!multiStepPlanner || (actualPlanner && stimulus.scenario == .short && mode != .baseline))
+        precondition(!prepare || (stimulus.scenario == .short && mode != .baseline && (!actualPlanner || multiStepPlanner)))
         let playback = stimulus.playback()
-        let observer = StreamObserver()
-        let planner = try ProbePlanner(key: actualPlanner ? voiceKey : nil, observer: observer)
+        let observer = StreamObserver(scenario: stimulus.scenario, simulateNavigation: frame.simulatesNavigation)
+        let planner = try ProbePlanner(key: actualPlanner ? voiceKey : nil, observer: observer, scenario: stimulus.scenario,
+                                      multiStep: multiStepPlanner)
         defer { planner.close(); playback.stop() }
 
-        let halt: (@Sendable () -> Void)? = actualPlanner ? { @Sendable in planner.close() } : nil
+        let singlePost = actualPlanner && !multiStepPlanner
+        let halt: (@Sendable () -> Void)? = singlePost ? { @Sendable in planner.close() } : nil
         var options = LiveOptions()
         if actualPlanner {
-            options.maxTurns = 1
-            options.maxTurnsWithNotes = 1
+            let turns = multiStepPlanner ? ProbePlanner.shortBudget : 1
+            options.maxTurns = turns
+            options.maxTurnsWithNotes = turns
         }
-        let brain = LiveBrain(options: options, key: "", frames: frame, desktop: ProbeDesktop(),
-                              sink: ProbeSink(observer: observer, stopPlanner: halt), log: nil, onEvent: { event in
+        let brain = LiveBrain(options: options, key: "", frames: frame,
+                              desktop: ProbeDesktop(simulateNavigation: frame.simulatesNavigation, browser: observer),
+                              sink: ProbeSink(observer: observer, stopPlanner: halt, frame: frame), log: nil, onEvent: { event in
             if !actualPlanner, event.kind == .request { planner.beginRun(event.run) }
             observer.brain(event)
         }, reader: { _, _, _, _ in
@@ -126,50 +141,48 @@ struct ContinuousTrial {
             throw ProviderError.streamEnded
         }, connect: { try planner.connect() })
         brain.onIncrementalTiming = { observer.mark($0) }
+        if prepare {
+            brain.enablePlanPreparation(connect: {
+                try ProbePlanner(key: actualPlanner ? voiceKey : nil, observer: observer, scenario: stimulus.scenario, preparation: true)
+            }, prewarm: true, observe: observer.preparation, diagnose: observer.preparationDiagnostic)
+        }
         var stopped = false
         defer { if !stopped { brain.shutdown() } }
 
         let socket: any TranscriptionSocket
         if let voiceKey {
-            socket = try OpenAITranscriptionSocket(apiKey: voiceKey, endpoint: mode == .baseline
-                ? OpenAITranscriptionSocket.endpoint : LiveHandsFreeInput.endpoint)
+            socket = try OpenAITranscriptionSocket(apiKey: voiceKey,
+                endpoint: mode.transportMode?.endpoint ?? OpenAITranscriptionSocket.endpoint)
         } else if mode == .baseline {
             socket = ScriptedTranscription(stimulus, combined: combinedBaselineFinal)
         } else {
             socket = ScriptedLive(stimulus)
         }
-        let meter = AudioMeter(socket: socket, appendType: mode == .baseline
-                               ? "input_audio_buffer.append" : "session.input_audio.append", pair: playback)
+        let markers = stimulus.scenario == .short ? Set(stimulus.starts + stimulus.ends) : []
+        let appendType = mode == .baseline || mode == .fast ? "input_audio_buffer.append" : "session.input_audio.append"
+        let meter = AudioMeter(socket: socket, appendType: appendType, pair: playback, markers: markers)
         defer { meter.close() }
 
         let baseline: VoiceInput?
         let continuous: ContinuousVoiceInput?
-        if mode == .baseline {
-            let once = ConnectionAllowance()
-            baseline = VoiceInput(target: ProbeSpeechTarget(brain), audio: playback.source(.baseline), connect: {
-                guard once.take() else {
-                    observer.reason("voice_reconnect")
-                    throw ProviderError.streamEnded
-                }
-                return meter
-            }, onStatus: { _ in }, onEvent: { event in
-                observer.voice(event)
-                if case .connected = event { playback.baselineReady() }
-            })
-            continuous = nil
-        } else {
+        if let transportMode = mode.transportMode {
             baseline = nil
             brain.start()
             guard let session = brain.beginIncremental(from: brain.gate.ticket) else { throw Rejection.unavailable }
+            if prepare { brain.armPlanPreparation(session: session) }
             let classifier: any VoiceBoundaryClassifier
             if let voiceKey { classifier = try OpenAIVoiceBoundaryClassifier(apiKey: voiceKey) }
-            else { classifier = ScriptedBoundaryClassifier() }
+            else {
+                classifier = ScriptedBoundaryClassifier(clauses: stimulus.scenario.clauses,
+                                                        latency: prepare ? .milliseconds(170) : .zero)
+            }
             continuous = ContinuousVoiceInput(audio: playback.source(.live), socket: meter,
                                               classifier: MeteredBoundaryClassifier(base: classifier, observer: observer),
-                                              decisions: mode == .decisions) { event in
+                                              mode: transportMode) { event in
                 @MainActor func handoff(_ instruction: ContinuousVoiceInput.Instruction, kind: String, event: IncrementalInstruction) {
                     let at = ContinuousClock.now
-                    let accepted = brain.receiveIncremental(event, session: session)
+                    let accepted = brain.receiveIncremental(event, session: session,
+                                                           offsets: instruction.startOffset..<instruction.endOffset)
                     observer.delivery(instruction.text, kind: kind, at: at, accepted: accepted)
                 }
                 switch event {
@@ -189,6 +202,27 @@ struct ContinuousTrial {
                 case .level: break
                 }
             }
+            if prepare, let continuous {
+                continuous.onPreparationCandidate = { [weak brain] candidate in
+                    brain?.offerPlanPreparation(candidate, session: session)
+                }
+                brain.setPreparationFollowUp(session: session) { [weak continuous] in
+                    continuous?.recentPreparationCandidate()
+                }
+            }
+        } else {
+            let once = ConnectionAllowance()
+            baseline = VoiceInput(target: ProbeSpeechTarget(brain), audio: playback.source(.baseline), connect: {
+                guard once.take() else {
+                    observer.reason("voice_reconnect")
+                    throw ProviderError.streamEnded
+                }
+                return meter
+            }, onStatus: { _ in }, onEvent: { event in
+                observer.voice(event)
+                if case .connected = event { playback.baselineReady() }
+            })
+            continuous = nil
         }
 
         do {
@@ -197,8 +231,9 @@ struct ContinuousTrial {
                 try await baseline.start(continuous: true)
             }
             continuous?.start()
-            try await observe(mode: mode, offline: voiceKey == nil, actualPlanner: actualPlanner,
-                              playback: playback, meter: meter, planner: planner, observer: observer, brain: brain)
+            try await observe(mode: mode, offline: voiceKey == nil, singlePost: singlePost,
+                              stepCount: stimulus.scenario.steps.count, playback: playback, meter: meter,
+                              planner: planner, observer: observer, brain: brain)
         } catch {
             observer.reason("voice_" + ProviderError.from(error).code)
         }
@@ -214,14 +249,14 @@ struct ContinuousTrial {
     }
 
     @MainActor
-    private static func observe(mode: StreamMode, offline: Bool, actualPlanner: Bool, playback: PairedAudio,
+    private static func observe(mode: StreamMode, offline: Bool, singlePost: Bool, stepCount: Int, playback: PairedAudio,
                                 meter: AudioMeter, planner: ProbePlanner, observer: StreamObserver, brain: LiveBrain) async throws {
         let readyDeadline = ContinuousClock.now + .seconds(mode == .baseline ? 7 : 9)
         var plannerExpired = false
         while !Task.isCancelled {
             let now = ContinuousClock.now, state = observer.evidence
             if state.voiceClosed { break }
-            if actualPlanner, !plannerExpired, state.posts.isEmpty, let request = state.requests.first,
+            if singlePost, !plannerExpired, state.posts.isEmpty, let request = state.requests.first,
                now >= request.at + .seconds(8) {
                 plannerExpired = true
                 observer.reason("planner_timeout")
@@ -231,9 +266,9 @@ struct ContinuousTrial {
                 let audioEnd = timing.origin + PairedAudio.duration(bytes: playback.expectedBytes)
                 let tail: Duration = mode == .baseline ? .milliseconds(1500) : .seconds(8)
                 let voiceDeadline = audioEnd + tail
-                let requestDeadline = actualPlanner && state.posts.isEmpty && !plannerExpired
+                let requestDeadline = singlePost && state.posts.isEmpty && !plannerExpired
                     ? state.requests.first.map { $0.at + .seconds(8) } : nil
-                if offline, !brain.isTaskOpen, state.completed.count == BrowserStep.allCases.count,
+                if offline, !brain.isTaskOpen, state.completed.count == stepCount,
                    meter.snapshot.bytes == playback.expectedBytes,
                    mode == .baseline || now >= audioEnd + .milliseconds(300) { break }
                 if now >= max(voiceDeadline, requestDeadline ?? voiceDeadline) {
@@ -256,12 +291,16 @@ private struct MeteredBoundaryClassifier: VoiceBoundaryClassifier {
     let observer: StreamObserver
 
     func classify(_ input: VoiceBoundaryInput) async throws -> VoiceBoundaryProposal {
+        try await classify(input, verifyingScope: false)
+    }
+
+    func classify(_ input: VoiceBoundaryInput, verifyingScope: Bool) async throws -> VoiceBoundaryProposal {
         try Task.checkCancellation()
         guard observer.admitClassifier(limit: 48) else {
             observer.reason("classifier_budget")
             throw ProviderError.cancelled
         }
-        return try await base.classify(input)
+        return try await base.classify(input, verifyingScope: verifyingScope)
     }
 }
 

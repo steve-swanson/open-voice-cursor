@@ -159,11 +159,12 @@ final class GatedContinuousAudio: AudioSource {
 
     typealias MakeVoice = @MainActor (any SpeechTarget, String, @escaping @Sendable (VoiceStatus) -> Void) -> VoiceInput
     typealias MakeContinuousVoice = @MainActor (
-        String, Bool, @escaping @Sendable () -> Bool, @escaping @MainActor (ContinuousVoiceInput.Event) -> Void
+        String, ContinuousVoiceInput.TransportMode, @escaping @Sendable () -> Bool,
+        @escaping @MainActor (ContinuousVoiceInput.Event) -> Void
     ) throws -> ContinuousVoiceInput
 
     static func make(config: ProviderConfig, recording: RecordingSwitch = RecordingSwitch(),
-                     talkKey: TalkKeySetting = TalkKeySetting(), capsule: LiveCapsule? = nil,
+                     talkKey: TalkKeySetting = TalkKeySetting(), preparePlansEarly: Bool = false, capsule: LiveCapsule? = nil,
                      callbacks: LiveCallbacks) async throws -> LiveBrainRun {
         let key = config.apiKey ?? ""
         if config.provider.requiresKey, key.isEmpty { throw Rejection.unavailable }
@@ -188,6 +189,9 @@ final class GatedContinuousAudio: AudioSource {
             observer.run?.reconcileContinuousVoice()
         },
                               connect: connect, recorder: recorder)
+        if preparePlansEarly, config.provider == .openAI, let connect {
+            brain.enablePlanPreparation(connect: connect, prewarm: true)
+        }
         let box = WeakBrain(brain)
         let bridge = LiveBridge(gate: brain.gate) { work in
             DispatchQueue.main.async { MainActor.assumeIsolated { if let brain = box.brain { work(brain) } } }
@@ -252,8 +256,8 @@ final class GatedContinuousAudio: AudioSource {
     init(brain: LiveBrain, bridge: LiveBridge, screen: LiveScreen, takeover: Takeover?, supportsVoice: Bool = true,
          mayUseMicrophone: @escaping @Sendable () -> Bool = { true },
          onContinuousLevel: @escaping @MainActor (Double) -> Void = { _ in },
-         makeContinuousVoice: @escaping MakeContinuousVoice = { key, decisions, canCapture, observe in
-             try ContinuousVoiceInput(apiKey: key, decisions: decisions,
+         makeContinuousVoice: @escaping MakeContinuousVoice = { key, mode, canCapture, observe in
+             try ContinuousVoiceInput(apiKey: key, mode: mode,
                                       audio: GatedContinuousAudio(audio: Microphone(), canCapture: canCapture), observe: observe)
          },
          makeVoice: @escaping MakeVoice = { VoiceInput(target: $0, apiKey: $1, onStatus: $2) }) {
@@ -342,7 +346,7 @@ final class GatedContinuousAudio: AudioSource {
         }
     }
 
-    func startContinuousVoice(apiKey: String, decisions: Bool, authorize: @escaping @MainActor () async -> Bool,
+    func startContinuousVoice(apiKey: String, mode: ContinuousVoiceInput.TransportMode, authorize: @escaping @MainActor () async -> Bool,
                               onStatus: @escaping @MainActor (ContinuousTalkStatus) -> Void) async {
         guard supportsVoice, !closed else {
             onStatus(.ended("GPT-Live is unavailable for this session."))
@@ -356,7 +360,10 @@ final class GatedContinuousAudio: AudioSource {
         guard let session = brain.beginIncremental(from: ticket) else {
             bridge.setContinuousArmed(false)
             hold?.handsFreeEnded(request)
-            onStatus(.ended("GPT-Live needs an idle session and an active takeover listener. Move the mouse or press a key, then try Talk again."))
+            let message = brain.canContinue
+                ? "Stop or Continue the paused task before starting GPT-Live."
+                : "GPT-Live needs an idle session and an active takeover listener. Move the mouse or press a key, then try Talk again."
+            onStatus(.ended(message))
             return
         }
         continuousTalk = ContinuousTalk(request: request, session: session, onStatus: onStatus)
@@ -384,7 +391,7 @@ final class GatedContinuousAudio: AudioSource {
             }
             do {
                 let gate = brain.gate, mayUseMicrophone = mayUseMicrophone
-                let input = try makeContinuousVoice(apiKey, decisions, {
+                let input = try makeContinuousVoice(apiKey, mode, {
                     gate.isCurrent(session) && mayUseMicrophone()
                 }) { [weak self] event in
                     self?.receiveContinuous(event, request: request)
@@ -411,6 +418,7 @@ final class GatedContinuousAudio: AudioSource {
 
     private func reconcileContinuousVoice() {
         guard let talk = continuousTalk else { return }
+        if brain.disarmPlanPreparation(session: talk.session, ifRevoked: true) { talk.input?.stopPreparation() }
         if !brain.gate.isCurrent(talk.session) {
             endContinuousVoice(notice: "GPT-Live ended. Pending speech was dropped.")
         } else if talk.input != nil, !mayUseMicrophone() {
@@ -421,19 +429,27 @@ final class GatedContinuousAudio: AudioSource {
     private func receiveContinuous(_ event: ContinuousVoiceInput.Event, request: Int) {
         reconcileContinuousVoice()
         guard let talk = continuousTalk, talk.request == request else { return }
-        let instruction: IncrementalInstruction
+        let instruction: IncrementalInstruction, offsets: Range<Int>
         switch event {
-        case .ready: return talk.onStatus(.ready)
+        case .ready:
+            if let input = talk.input, brain.armPlanPreparation(session: talk.session, allowed: mayUseMicrophone) {
+                let session = talk.session
+                input.onPreparationCandidate = { [weak brain] candidate in brain?.offerPlanPreparation(candidate, session: session) }
+                brain.setPreparationFollowUp(session: session) { [weak input] in input?.recentPreparationCandidate() }
+            }
+            return talk.onStatus(.ready)
         case .level(let level): return onContinuousLevel(level)
         case .metric: return
-        case .append(let words): instruction = .append(words.text)
-        case .correction(let words): instruction = .correct(words.text)
+        case .append(let words):
+            (instruction, offsets) = (.append(words.text), words.startOffset..<words.endOffset)
+        case .correction(let words):
+            (instruction, offsets) = (.correct(words.text), words.startOffset..<words.endOffset)
         case .cancel:
             return endContinuousVoice(reason: .cancelledByUser, notice: "GPT-Live stopped by voice.")
         case .failed(let failure):
             return endContinuousVoice(notice: Self.continuousFailure(failure))
         }
-        if !brain.receiveIncremental(instruction, session: talk.session) {
+        if !brain.receiveIncremental(instruction, session: talk.session, offsets: offsets) {
             endContinuousVoice(notice: "GPT-Live ended. Pending speech was dropped.")
         }
     }
@@ -445,9 +461,10 @@ final class GatedContinuousAudio: AudioSource {
         case .classifierUnavailable: return "GPT-Live could not check instruction boundaries. Choose Talk to try again."
         case .microphone, .audioEnded: return "The microphone stopped. GPT-Live ended."
         case .handshakeTimeout: return "GPT-Live did not connect in time. Choose Talk to try again."
-        case .providerError: return "OpenAI refused or ended GPT-Live. Check access to GPT-Live 1.2 before trying again."
+        case .providerError: return "OpenAI refused or ended GPT-Live. Check access to the selected speech model before trying again."
         case .disconnected: return "GPT-Live lost its connection. Choose Talk to try again."
         case .invalidPCM, .invalidTranscript: return "GPT-Live stopped after receiving invalid audio or transcript data."
+        case .audioLimit: return "GPT-Live reached its audio buffer limit. Choose Talk to start a fresh stream."
         }
     }
 
@@ -455,6 +472,7 @@ final class GatedContinuousAudio: AudioSource {
         guard let talk = continuousTalk else { return }
         continuousTalk = nil
         talk.monitor?.cancel()
+        brain.disarmPlanPreparation(session: talk.session)
         if reason == .cancelledByUser {
             brain.receiveIncremental(.cancel, session: talk.session)
         } else if let ticket = brain.gate.revokeIncremental(talk.session) {

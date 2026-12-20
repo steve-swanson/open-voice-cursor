@@ -29,11 +29,18 @@ final class SpeechRenderer {
     private let synthesizer = AVSpeechSynthesizer()
 
     func render(_ text: String) async throws -> Data {
+        try await render(text, wordRanges: []).pcm
+    }
+
+    static let defaultPace = AVSpeechUtteranceDefaultSpeechRate
+
+    func render(_ text: String, wordRanges: [NSRange], pace: Float? = nil) async throws -> RenderedSpeech {
         let utterance = AVSpeechUtterance(string: text)
         guard let voice = AVSpeechSynthesisVoice(language: "en-US") else { throw AudioFailure.voiceUnavailable }
         utterance.voice = voice
-        let renderer = PCMCollector()
-        let (result, out) = AsyncThrowingStream<Data, Error>.makeStream()
+        if let pace { utterance.rate = pace }
+        let renderer = PCMCollector(wordRanges: wordRanges)
+        let (result, out) = AsyncThrowingStream<RenderedSpeech, Error>.makeStream()
         let timeout = Task {
             do { try await Task.sleep(for: .seconds(12)) } catch { return }
             out.finish(throwing: AudioFailure.synthesisTimeout)
@@ -43,7 +50,7 @@ final class SpeechRenderer {
             synthesizer.stopSpeaking(at: .immediate)
         }
 
-        synthesizer.write(utterance) { buffer in
+        let bufferCallback: AVSpeechSynthesizer.BufferCallback = { buffer in
             do {
                 guard let pcm = buffer as? AVAudioPCMBuffer else { throw AudioFailure.format }
                 if pcm.frameLength == 0 {
@@ -56,25 +63,54 @@ final class SpeechRenderer {
                 out.finish(throwing: error)
             }
         }
+        if wordRanges.isEmpty {
+            synthesizer.write(utterance, toBufferCallback: bufferCallback)
+        } else {
+            synthesizer.write(utterance, toBufferCallback: bufferCallback, toMarkerCallback: { markers in
+                renderer.record(markers)
+            })
+        }
         for try await data in result { return data }
         throw AudioFailure.format
     }
 }
 
+struct RenderedSpeech: Sendable {
+    let pcm: Data
+    /// Byte offsets in the trimmed 24 kHz PCM where the requested words begin.
+    let wordOnsets: [Int]
+}
+
 enum AudioFailure: String, Error {
-    case voiceUnavailable, synthesisTimeout, format, silentSpeech, duplicateStart
+    case voiceUnavailable, synthesisTimeout, format, silentSpeech, duplicateStart, missingWordMarkers
 }
 
 /// Synthesis delivers serial buffers. Convert each to native little-endian PCM16 and hold it in memory.
 private final class PCMCollector: @unchecked Sendable {
     private var samples: [Int16] = []
     private var converter: AVAudioConverter?
+    private var sourceFrames = 0
+    private let wordRanges: [NSRange]
+    private let markerLock = NSLock()
+    private var markerBytes: [NSRange: Set<Int>] = [:]
+
+    init(wordRanges: [NSRange]) { self.wordRanges = wordRanges }
+
+    func record(_ markers: [AVSpeechSynthesisMarker]) {
+        markerLock.withLock {
+            for marker in markers where marker.mark == .word && wordRanges.contains(marker.textRange) {
+                markerBytes[marker.textRange, default: []].insert(marker.byteSampleOffset)
+            }
+        }
+    }
 
     func append(_ buffer: AVAudioPCMBuffer) throws {
         if converter == nil {
             guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(Signal.sampleRate),
                                              channels: 1, interleaved: true) else { throw AudioFailure.format }
             converter = AVAudioConverter(from: buffer.format, to: format)
+            // The connected take maps source-frame markers onto one continuous resampled timeline.
+            if !wordRanges.isEmpty { converter?.primeMethod = .none }
         }
         guard let converter, converter.inputFormat == buffer.format else { throw AudioFailure.format }
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * Double(Signal.sampleRate) / buffer.format.sampleRate) + 64
@@ -89,16 +125,33 @@ private final class PCMCollector: @unchecked Sendable {
             return buffer
         }
         guard status != .error else { throw AudioFailure.format }
+        sourceFrames += Int(buffer.frameLength)
         samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
     }
 
-    func trimmed() throws -> Data {
+    func trimmed() throws -> RenderedSpeech {
         // Trim leading and trailing synthesizer padding before inserting the exact silent interval.
         let audible: (Int16) -> Bool = { abs(Int($0)) > 300 }
         guard let first = samples.firstIndex(where: audible), let last = samples.lastIndex(where: audible) else {
             throw AudioFailure.silentSpeech
         }
-        return samples[first...last].withUnsafeBytes { Data($0) }
+        let pcm = samples[first...last].withUnsafeBytes { Data($0) }
+        guard !wordRanges.isEmpty else { return RenderedSpeech(pcm: pcm, wordOnsets: []) }
+        guard let format = converter?.inputFormat, format.channelCount == 1 else { throw AudioFailure.format }
+        let bytesPerFrame = Int(format.streamDescription.pointee.mBytesPerFrame)
+        guard bytesPerFrame > 0 else { throw AudioFailure.format }
+        let markers = markerLock.withLock { markerBytes }
+        let onsets = try wordRanges.map { range in
+            guard let offsets = markers[range], offsets.count == 1, let bytes = offsets.first,
+                  bytes.isMultiple(of: bytesPerFrame), bytes / bytesPerFrame < sourceFrames
+            else { throw AudioFailure.missingWordMarkers }
+            let sourceFrame = bytes / bytesPerFrame
+            let frame = Int((Double(sourceFrame) * Double(Signal.sampleRate) / format.sampleRate).rounded())
+            guard frame > first, frame < last else { throw AudioFailure.missingWordMarkers }
+            return (frame - first) * 2
+        }
+        guard zip(onsets, onsets.dropFirst()).allSatisfy({ $0 < $1 }) else { throw AudioFailure.missingWordMarkers }
+        return RenderedSpeech(pcm: pcm, wordOnsets: onsets)
     }
 }
 

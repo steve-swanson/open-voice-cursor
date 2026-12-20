@@ -113,6 +113,7 @@ final class FakeSocket: TranscriptionSocket, @unchecked Sendable {
     var sent: [String] { lock.lock(); defer { lock.unlock() }; return sentStorage }
     var closed: Bool { lock.lock(); defer { lock.unlock() }; return closedStorage }
     var sentTypes: [String] { sent.compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["type"] as? String } }
+    var awaitingMessage: Bool { lock.withLock { !waiters.isEmpty && inbox.isEmpty } }
 
     func send(_ text: String) async throws {
         let closed = lock.withLock { () -> Bool in

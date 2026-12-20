@@ -34,14 +34,15 @@ struct LiveRequest: @unchecked Sendable {
     }
 
     /// One `response.create`. With a chain it carries only what is new since that reply.
-    func message(chain: LiveSocket.Chain?, lane: String) throws -> Data {
+    func message(chain: LiveSocket.Chain?, lane: String, sorted: Bool = false) throws -> Data {
         var body = LiveAPI.body(options: options, history: chain.map { Array(history[$0.from...]) } ?? history, words: nil, frame: frame,
                                 focus: focus, detail: detail, notes: chain == nil ? notes : nil, earlier: chain == nil ? earlier : [])
         body["stream"] = nil
         body["type"] = "response.create"
         body["stream_id"] = lane
         body["previous_response_id"] = chain?.responseID
-        return try JSONSerialization.data(withJSONObject: body, options: .withoutEscapingSlashes)
+        return try JSONSerialization.data(withJSONObject: body,
+                                          options: sorted ? [.withoutEscapingSlashes, .sortedKeys] : .withoutEscapingSlashes)
     }
 }
 

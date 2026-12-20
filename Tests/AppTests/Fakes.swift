@@ -15,7 +15,7 @@ import SkySteerCore
     var holdVoice = false
     var heldVoices: [CheckedContinuation<Void, Never>] = []
     var voiceError: Error?
-    var continuousDecisions: [Bool] = []
+    var continuousModes: [ContinuousVoiceInput.TransportMode] = []
     var continuousStatuses: [@MainActor (ContinuousTalkStatus) -> Void] = []
     var inputTicket: Int?
 
@@ -33,9 +33,9 @@ import SkySteerCore
         if let voiceError { throw voiceError }
     }
     func stopVoice() { voiceStops += 1 }
-    func startContinuousVoice(apiKey: String, decisions: Bool, authorize: @escaping @MainActor () async -> Bool,
+    func startContinuousVoice(apiKey: String, mode: ContinuousVoiceInput.TransportMode, authorize: @escaping @MainActor () async -> Bool,
                               onStatus: @escaping @MainActor (ContinuousTalkStatus) -> Void) async {
-        continuousDecisions.append(decisions)
+        continuousModes.append(mode)
         continuousStatuses.append(onStatus)
         if !(await authorize()) { onStatus(.ended("Microphone access is off. You can still type a task.")) }
     }
@@ -52,6 +52,7 @@ extension [Permission: Bool] {
     var grants: [Permission: Bool]
     var talkKey = TalkKey.standard
     var savedHandsFreeSpeechMode: String?
+    var preparePlansEarly = false
     var recordsSessions = false
     var savedProvider: String?
     var savedModel: String?

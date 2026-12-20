@@ -4,6 +4,8 @@ import SkySteerCore
 /// Everything a local log line may hold. Writing, reading and exporting all go through here, so a text that is not
 /// one of these fixed names never gets into a file, the Task History window or an export, whatever an older log has.
 enum TraceSchema {
+    private static let preparationEvents: Set<String> = ["plan_preparation_reused", "plan_preparation_missed"]
+    private static let preparationMisses = Set(PlanPreparationDiagnostic.Miss.allCases.map(\.rawValue))
     static let events: Set<String> = [
         "task_started", "words_used", "task_ended", "task_stopped", "send_dropped", "done_without_action",
         "text_submitted", "partial_submitted", "speech_hold", "prime_done",
@@ -73,9 +75,21 @@ enum TraceSchema {
 
     /// Nil for a line that is no known event. Unknown fields are dropped; an unknown value of a known one becomes "other".
     static func clean(_ record: [String: Any]) -> [String: TraceValue]? {
-        guard let event = record["event"] as? String, events.contains(event) else { return nil }
+        guard let event = record["event"] as? String, events.contains(event) || preparationEvents.contains(event) else { return nil }
+        let preparation = preparationEvents.contains(event)
         var result: [String: TraceValue] = [:]
         for (key, value) in record {
+            if preparation {
+                if key == "reason", event == "plan_preparation_missed", let reason = value as? String {
+                    result[key] = .word(preparationMisses.contains(reason) ? reason : "other")
+                    continue
+                }
+                guard key == "event" || key == "brain" || key == "t_ms" else { continue }
+                if key == "event" {
+                    result[key] = .word(event)
+                    continue
+                }
+            }
             if key == "build" {
                 if let text = value as? String { result[key] = .word(BuildInfo.isRevision(text) ? text : "other") }
             } else if let allowed = words[key] {

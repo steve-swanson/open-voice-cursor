@@ -36,6 +36,28 @@ import SkySteerCore
 
     // MARK: Written by the brain
 
+    func testPreparationTraceAcceptsOnlyFixedReuseAndMissFields() throws {
+        let log = try LiveRunLog(folder: folder)
+        let scoped = log.scoped(["task": 42, "request": 5, "offset": 18, "frame_ms": 341, "text_length": 30,
+                                 "transcript": "Fixture private words", "screen": "Fixture image data"])
+        scoped.planPreparation(miss: nil)
+        scoped.planPreparation(miss: .sceneMismatch)
+        scoped.write("plan_preparation_missed", ["reason": "Fixture private reason"])
+        scoped.write("plan_preparation_reused", ["reason": "scene_mismatch"])
+        let lines = try String(contentsOfFile: log.path, encoding: .utf8).split(separator: "\n")
+        let rows = try lines.map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+        XCTAssertEqual(rows.compactMap { $0["event"] as? String }, [
+            "plan_preparation_reused", "plan_preparation_missed", "plan_preparation_missed", "plan_preparation_reused",
+        ])
+        XCTAssertEqual(rows.compactMap { $0["reason"] as? String }, ["scene_mismatch", "other"])
+        XCTAssertEqual(rows.map { Set($0.keys) }, [
+            ["event", "brain", "t_ms"],
+            ["event", "brain", "t_ms", "reason"],
+            ["event", "brain", "t_ms", "reason"],
+            ["event", "brain", "t_ms"],
+        ])
+    }
+
     func testTheLogCountsCommandsOnWhatCouldNotBeRead() async throws {
         let log = try LiveRunLog(folder: folder), events = Collector(), desktop = FakeDesktop()
         desktop.targets = [LiveTarget()]

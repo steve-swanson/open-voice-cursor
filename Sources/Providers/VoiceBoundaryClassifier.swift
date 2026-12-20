@@ -3,6 +3,13 @@ import Foundation
 /// The classifier proposes an exact prefix. ContinuousVoiceInput owns consumption and execution handoff.
 package protocol VoiceBoundaryClassifier: Sendable {
     func classify(_ input: VoiceBoundaryInput) async throws -> VoiceBoundaryProposal
+    func classify(_ input: VoiceBoundaryInput, verifyingScope: Bool) async throws -> VoiceBoundaryProposal
+}
+
+extension VoiceBoundaryClassifier {
+    package func classify(_ input: VoiceBoundaryInput, verifyingScope: Bool) async throws -> VoiceBoundaryProposal {
+        try await classify(input)
+    }
 }
 
 package struct VoiceBoundaryInput: Codable, Sendable {
@@ -19,9 +26,16 @@ package struct VoiceBoundaryInput: Codable, Sendable {
     package let proposedIgnoreBytes: Int?
     /// The proposed boundary came from a prior whole ignore and can extend over new non-action speech.
     package let allowsIgnoreExtension: Bool?
+    /// Local request policy for an unresolved Minimal delay word edge. This is never sent as input.
+    package private(set) var allowsDetachedCommaAppend: Bool? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case recentContext, pending, pauseOffsets, quietRecheck, ignoredContext, proposedIgnoreBytes, allowsIgnoreExtension
+    }
 
     package init(recentContext: String, pending: String, pauseOffsets: [Int] = [], quietRecheck: Bool = false,
-                 ignoredContext: String = "", proposedIgnoreBytes: Int? = nil, allowsIgnoreExtension: Bool? = nil) {
+                 ignoredContext: String = "", proposedIgnoreBytes: Int? = nil, allowsIgnoreExtension: Bool? = nil,
+                 allowsDetachedCommaAppend: Bool? = nil) {
         self.recentContext = recentContext
         self.pending = pending
         self.pauseOffsets = pauseOffsets
@@ -29,12 +43,14 @@ package struct VoiceBoundaryInput: Codable, Sendable {
         self.ignoredContext = ignoredContext
         self.proposedIgnoreBytes = proposedIgnoreBytes
         self.allowsIgnoreExtension = allowsIgnoreExtension
+        self.allowsDetachedCommaAppend = allowsDetachedCommaAppend
     }
 }
 
 package struct VoiceBoundaryProposal: Decodable, Sendable {
     package enum Kind: String, Decodable, Sendable {
         case wait, append, correction, cancel, ignore
+        case appendBeforeComma = "append_before_comma"
         case freshAppend = "fresh_append"
         case freshCorrection = "fresh_correction"
         case freshCancel = "fresh_cancel"
@@ -64,30 +80,114 @@ package struct VoiceBoundaryProposal: Decodable, Sendable {
 /// A partial classifier response is never used as an instruction.
 package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     private static let endpoint = URL(string: "https://api.openai.com/v1/responses")!
+    // Each classification opens at most one HTTP request. The scheduler owns retries and the probe
+    // counts them at the classifier boundary.
+    private static let singleAttemptTransport = URLSessionTransport(retryConnectionLost: false)
     private let key: String
     private let transport: any HTTPTransport
 
-    package init(apiKey: String, transport: any HTTPTransport = URLSessionTransport.shared) throws {
+    package init(apiKey: String, transport: (any HTTPTransport)? = nil) throws {
         key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw ProviderError.missingKey }
-        self.transport = transport
+        self.transport = transport ?? Self.singleAttemptTransport
     }
 
     package func classify(_ input: VoiceBoundaryInput) async throws -> VoiceBoundaryProposal {
-        let body = try await openChecked(transport, request(input))
-        let data = try await collectBody(body, limit: 32_768)
-        guard let response = try? JSONDecoder().decode(Response.self, from: data),
-              response.status == "completed" else { throw Failure.invalidOutput }
+        try await classify(input, verifyingScope: false)
+    }
+
+    package func classify(_ input: VoiceBoundaryInput, verifyingScope: Bool) async throws -> VoiceBoundaryProposal {
+        let careful = verifyingScope || input.quietRecheck || input.proposedIgnoreBytes != nil || !input.ignoredContext.isEmpty
+        let allowsDetachedCommaAppend = !careful && input.allowsDetachedCommaAppend == true
+        let model = careful ? "gpt-5.6-luna" : "gpt-6.1-terra"
+        let tierKey = TierMemory.key(host: Self.endpoint.host, model: model)
+        let useFastTier = !TierMemory.isUnsupported(tierKey)
+        let urlRequest = try request(input, model: model, effort: careful ? "low" : "none", useFastTier: useFastTier,
+                                     allowsDetachedCommaAppend: allowsDetachedCommaAppend)
+        try Task.checkCancellation()
+        let (head, body) = try await transport.open(urlRequest)
+        guard head.status == 200 else {
+            let data = (try? await collectBody(body, limit: 65_536)) ?? Data()
+            try Task.checkCancellation()
+            if useFastTier, head.status == 400, Self.rejectsFastTier(data) {
+                TierMemory.markUnsupported(tierKey)
+            }
+            throw ProviderError.from(status: head.status, headers: head.headers, body: data)
+        }
+        let result = try await Self.readCompletion(body)
+        guard result.kind != .appendBeforeComma,
+              !allowsDetachedCommaAppend || result.kind.confirmedAction == nil else { throw Failure.invalidOutput }
+        if allowsDetachedCommaAppend, result.kind == .append, result.prefix.last?.isLetter == true,
+           result.prefix.utf8.elementsEqual(input.pending.utf8) {
+            return .init(kind: .appendBeforeComma, prefix: result.prefix)
+        }
+        return result
+    }
+
+    private static func readCompletion(_ stream: AsyncThrowingStream<Data, Error>) async throws -> VoiceBoundaryProposal {
+        var parser = SSEParser(maxLineBytes: 32_768)
+        var remainingBytes = 128 * 1024
+        let decoder = JSONDecoder()
+        for try await chunk in stream {
+            try Task.checkCancellation()
+            guard chunk.count <= remainingBytes else { throw Failure.invalidOutput }
+            remainingBytes -= chunk.count
+            for event in try parser.feed(chunk) {
+                if event.data == "[DONE]" { throw ProviderError.streamEnded }
+                let data = Data(event.data.utf8)
+                let metadata = try decoder.decode(EventType.self, from: data)
+                guard event.name == nil || event.name == metadata.type else { throw Failure.invalidOutput }
+                switch metadata.type {
+                case "response.completed":
+                    let response = try decoder.decode(Completion.self, from: data).response
+                    let result = try proposal(from: response, decoder: decoder)
+                    try Task.checkCancellation()
+                    return result
+                case "response.incomplete", "response.failed", "error", "response.refusal.delta", "response.refusal.done":
+                    throw Failure.invalidOutput
+                default:
+                    continue
+                }
+            }
+        }
+        try Task.checkCancellation()
+        throw ProviderError.streamEnded
+    }
+
+    private static func proposal(from response: Response, decoder: JSONDecoder) throws -> VoiceBoundaryProposal {
+        guard response.status == "completed" else { throw Failure.invalidOutput }
         let messages = response.output.filter { $0.type == "message" }
         guard messages.count == 1,
               let content = messages.first?.content, content.count == 1,
               let output = content.first, output.type == "output_text", let text = output.text,
-              let result = try? JSONDecoder().decode(VoiceBoundaryProposal.self, from: Data(text.utf8))
+              let result = try? decoder.decode(VoiceBoundaryProposal.self, from: Data(text.utf8))
         else { throw Failure.invalidOutput }
         return result
     }
 
     private enum Failure: Error { case invalidOutput }
+    private struct EventType: Decodable { let type: String }
+    private struct Completion: Decodable { let response: Response }
+
+    private struct HTTPRejection: Decodable {
+        struct Detail: Decodable {
+            let param: String?
+            let code: String?
+            let message: String?
+        }
+        let error: Detail
+    }
+
+    private static func rejectsFastTier(_ data: Data) -> Bool {
+        guard let detail = try? JSONDecoder().decode(HTTPRejection.self, from: data).error else { return false }
+        let message = detail.message?.lowercased() ?? ""
+        guard detail.param == "service_tier" || message.contains("service_tier") || message.contains("service tier") else {
+            return false
+        }
+        return ["unsupported_parameter", "unsupported_value", "unknown_parameter"].contains(detail.code ?? "")
+            || ["unsupported", "not supported", "does not support", "supported values", "unknown parameter"]
+                .contains(where: message.contains)
+    }
 
     private struct Response: Decodable {
         struct Item: Decodable {
@@ -102,7 +202,8 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
         let output: [Item]
     }
 
-    private func request(_ input: VoiceBoundaryInput) throws -> URLRequest {
+    private func request(_ input: VoiceBoundaryInput, model: String, effort: String, useFastTier: Bool,
+                         allowsDetachedCommaAppend: Bool) throws -> URLRequest {
         let transcript = String(decoding: try JSONEncoder().encode(input), as: UTF8.self)
         let kinds: [String]
         if input.proposedIgnoreBytes != nil, input.allowsIgnoreExtension != true {
@@ -126,20 +227,26 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
                 "additionalProperties": false,
             ] as [String: Any],
         ]
-        var request = try jsonRequest(Self.endpoint, body: [
-            "model": "gpt-5.6-luna",
+        var payload: [String: Any] = [
+            "model": model,
             "store": false,
-            "stream": false,
-            "reasoning": ["effort": "low"],
+            "stream": true,
+            "reasoning": ["effort": effort],
             "max_output_tokens": 1_024,
-            "instructions": Self.instructions,
+            "instructions": allowsDetachedCommaAppend ? Self.instructions + "\n\n" + Self.detachedCommaInstructions : Self.instructions,
             "input": transcript,
             "text": ["format": format],
-        ], timeout: 6)
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        ]
+        if useFastTier { payload["service_tier"] = "fast" }
+        var request = try jsonRequest(Self.endpoint, body: payload, timeout: 6)
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         return request
     }
+
+    private static let detachedCommaInstructions = """
+    Additional requirement for this ordinary check of a still-growing word. Approve append of ALL pending only when it is a clear, affirmative, independent request and an immediately following detached ASCII comma could only be a delimiter. This includes ordinary complete actions and navigation to a clear single destination. Leading spaces or punctuation from a previous action can belong to the new request. Keep every original byte.
+    If a comma could be part of a value, name, dictated or quoted content, number, UI label, list, literal address or URL, path, or unresolved qualification, return wait with empty prefix instead of a whole append. Do not shorten the request to evade the rule. Never append a negation, condition, example, incomplete phrase or ambiguous request. Apply this additional test only to a whole append. A genuine shorter independent first action with later words still uses the ordinary split rule. Other outcomes and all safety and scope rules are unchanged.
+    """
 
     private static let instructions = """
     Classify the first semantic unit of a rolling speech transcript for a desktop assistant. The user message is
@@ -198,6 +305,12 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     edge, including after a dangling connector, wait. Include a leading conjunction already at the start of
     pending. Exclude a connector to the next step.
 
+    At the live edge, check that the action has its actual object and destination. An application or
+    location may only modify the noun that follows, especially after a request for a new item. Do not
+    guess which item to create, where to move it, or how to qualify a named target. Wait when the words
+    leave an essential argument open. If the actual first action is complete and the next words
+    clearly begin a separate imperative, the first action may be emitted even when the next one is incomplete.
+
     Examples (only the verbatim prefix indicated may be consumed):
     pending: "Launch a text editor and start a document" -> append "Launch a text editor"
     pending: " and select all the text then copy it and switch to the" -> append " and select all the text"
@@ -212,6 +325,12 @@ package struct OpenAIVoiceBoundaryClassifier: VoiceBoundaryClassifier {
     pending: "Dim the display so it looks softer and" -> wait ""
     pending: "Collapse the sidebar to make room for the preview then open the calendar" -> append "Collapse the sidebar to make room for the preview"
     pending: "Move the window to the" -> wait ""
+    pending: "Open a new spreadsheet app" -> wait ""
+    pending: "Open a new spreadsheet app window and import" -> append "Open a new spreadsheet app window"
+    pending: "Open a new window go to" -> append "Open a new window"
+    pending: " go to" -> wait ""
+    pending: "Open the recent proposal for" -> wait ""
+    pending: "Open the recent proposal for the library and print" -> append "Open the recent proposal for the library"
     pending: "Please enter the words peace and quiet in the form" -> append "Please enter the words peace and quiet in the form"
     pending: "I was just saying to open a file" -> ignore "I was just saying to open a file"
     pending: "Switch to the folder unless" -> wait ""

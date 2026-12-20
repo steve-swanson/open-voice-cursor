@@ -22,6 +22,7 @@ import XCTest
         for (mode, rawValue) in [
             (HandsFreeSpeechMode.live, "gpt-live-1.2"),
             (.liveWithDecisions, "gpt-live-1.2-with-decisions"),
+            (.minimalDelay, "gpt-live-transcribe-minimal"),
             (.transcribe, "gpt-transcribe"),
         ] {
             model.setHandsFreeSpeechMode(mode)
@@ -59,7 +60,7 @@ import XCTest
         XCTAssertFalse(model.talking)
         XCTAssertEqual(backend.runs[0].voiceStarts, 0)
         XCTAssertFalse(model.canChangeHandsFreeSpeechMode)
-        model.setHandsFreeSpeechMode(.liveWithDecisions)
+        model.setHandsFreeSpeechMode(.minimalDelay)
         XCTAssertEqual(model.handsFreeSpeechMode, .live)
         XCTAssertEqual(backend.savedHandsFreeSpeechMode, HandsFreeSpeechMode.live.rawValue)
 
@@ -81,5 +82,33 @@ import XCTest
         XCTAssertEqual(model.handsFreeSpeechMode, .liveWithDecisions)
         XCTAssertFalse(model.talking)
         XCTAssertTrue(backend.liveRequests.isEmpty)
+    }
+
+    func testPreparePlansEarlyDefaultsOffAndPersistsOnlyWhenChangedInLiveSettings() async {
+        let backend = FakeBackend(grants: .executeAndTalk)
+        let model = await connectedModel(backend)
+        XCTAssertFalse(model.preparePlansEarly)
+        model.setPreparePlansEarly(true)
+        XCTAssertFalse(backend.preparePlansEarly, "Standard must not activate preparation")
+        model.setHandsFreeSpeechMode(.minimalDelay)
+        model.setPreparePlansEarly(true)
+        XCTAssertTrue(AppModel(backend: backend).preparePlansEarly)
+
+        backend.holdPermission = .screen
+        let starting = Task { await model.startExecute() }
+        while !backend.isHoldingPermission { await Task.yield() }
+        model.setPreparePlansEarly(false)
+        XCTAssertTrue(model.preparePlansEarly)
+        backend.releasePermission()
+        let started = await starting.value
+        XCTAssertTrue(started)
+        XCTAssertEqual(backend.liveRequests.last?.preparePlansEarly, true)
+        model.setPreparePlansEarly(false)
+        XCTAssertTrue(backend.preparePlansEarly)
+        model.endSession()
+        model.setHandsFreeSpeechMode(.transcribe)
+        let standard = await model.startExecute()
+        XCTAssertTrue(standard)
+        XCTAssertEqual(backend.liveRequests.last?.preparePlansEarly, false)
     }
 }

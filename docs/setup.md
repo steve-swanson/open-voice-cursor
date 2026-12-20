@@ -51,9 +51,11 @@ Ask about what is on the screen, such as "Summarize this page", and the answer a
 
 ## Experimental GPT-Live hands-free
 
-With **OpenAI** selected, open **Settings… → Hands-Free Speech** before starting Execute. **GPT-Transcribe (Standard)** waits for a complete sentence. **GPT-Live 1.2 without Decisions** checks for complete independent instructions as speech arrives. **GPT-Live 1.2 with Decisions** adds hints that can trigger an earlier check. Either Live option can start real actions while you are still speaking. Commands already sent to macOS cannot be recalled.
+With **OpenAI** selected, open **Settings… → Hands-Free Speech** before starting Execute. **GPT-Transcribe (Standard)** waits for a complete sentence. **GPT-Live 1.2 without Decisions** checks for complete independent instructions as speech arrives. **GPT-Live 1.2 with Decisions** adds hints that can trigger an earlier check. **GPT-Live Transcribe (Minimal delay)** uses OpenAI's transcription-only stream and the same boundary checks. It can return partial text sooner with lower transcription accuracy. Every Live option can start real actions while you are still speaking. Commands already sent to macOS cannot be recalled. [OpenAI realtime transcription](https://developers.openai.com/api/docs/guides/realtime-transcription)
 
-1. Choose a Live mode. Execute still needs Screen Recording and Accessibility. Choose **Start Now**, then move the mouse or press a key so the takeover listener sees you. Allow Microphone when prompted. Your OpenAI key needs access to GPT-Live 1.2, the Responses boundary model and your planning model.
+**Prepare Plans Early** is a separate, off-by-default option in all three Live modes. Turn it on before Execute. After you choose **Talk**, it can send partial words and extra images of your main display to OpenAI before an instruction is confirmed, including instructions that never run. These requests can add charges. Only confirmed instructions can run, and they can run before you finish speaking. When an already-sent request exactly matches the confirmed instruction and current screen, it can have up to 150 ms to finish before ordinary planning takes over. Preparation is off during local session recording. If you turn recording on during Talk, start a new Talk with recording off to use preparation again.
+
+1. Choose a Live mode. Execute still needs Screen Recording and Accessibility. Choose **Start Now**, then move the mouse or press a key so the takeover listener sees you. Allow Microphone when prompted. Your OpenAI key needs access to the selected speech model, the Responses boundary models and your planning model.
 2. From an idle session, press Right Command twice or use **Talk**. Wait for **Connecting GPT-Live** to give way to **Listening**. The microphone continuously streams to OpenAI while Live Talk is on. A single talk-key hold keeps the current stream and does not interrupt the task.
 3. Open [Voice Click Test](voice-test.html) as a local HTML file and keep the browser in front on your main display. When the capsule shows **Listening**, click **Start trial** and say this in one flow at a normal pace.
 
@@ -62,9 +64,9 @@ With **OpenAI** selected, open **Settings… → Hands-Free Speech** before star
    Click **Mark speech ended** by hand as soon as you finish speaking. The first click can lag and the last click can arrive after the marker. Compare **Before marker** with the numbered click log. Elapsed times start at **Start trial**. Choose **Reset** before the next trial.
 4. Press **Esc** to drop pending speech and pause any active task, or **Stop** to end it. Opening the task field also closes Live Talk and drops pending speech. A failure ends the stream and requires a deliberate **Talk** to try again. For rollback, choose **End Session**, switch to **GPT-Transcribe (Standard)** in **Settings…**, and choose **Start Now** again.
 
-The classifier gets the transcript and speech context, including earlier confirmed speech, via OpenAI Responses (`gpt-5.6-luna`, storage off). GPT-Live, classification, and optional Decisions can add cost.
+The classifier gets the transcript and speech context, including earlier confirmed speech, via OpenAI Responses with storage off. It uses `gpt-6.1-terra` for ordinary checks and `gpt-5.6-luna` for quiet and scope checks. Checks can start in a short burst, then refill at one request every 600 ms after the burst allowance is used. OpenAI charges for streaming voice and each boundary request at the selected model and service-tier rates. Fast service where available and optional Decisions can add cost.
 
-Live Talk ends if pending speech and retained ignored speech together exceed 16 KiB or if the oldest unresolved word has waited 20 seconds. The timer applies only to unresolved words. Listening can continue across complete instructions. An incomplete ending or mixed conversation can leave the classifier waiting for more context or unable to agree on an instruction. If it stalls or ends, restart **Talk** from idle and state the remaining instruction clearly. Silence and audio levels by themselves do not hold or stop execution.
+Live Talk ends if pending speech and retained ignored speech together exceed 16 KiB or if the oldest unresolved word has waited 20 seconds. The timer applies only to unresolved words. Minimal delay uses local quiet audio to commit turns for transcription housekeeping and stops if a turn reaches its two-minute audio buffer limit. The classifier can use deltas throughout a turn. A confirmed instruction ending at an unresolved word waits for a visible delimiter or a matching completed transcript item. A match can also trigger one ordinary check when a stricter word-edge check returned wait. An incomplete ending or mixed conversation can leave the classifier waiting for context. If it stalls, use **Stop** to discard pending speech, then restart **Talk** from idle and state the remaining instruction. **Continue** can resume a paused task using its recorded progress. Pending voice words are discarded when Live Talk closes.
 
 ## Known limits
 
@@ -173,6 +175,23 @@ Choose **Task History…** from the menu-bar cursor icon to inspect recent tasks
 To report a slow or failed task, choose **Export This Task…** and attach the exported file yourself. The export contains that single task only.
 
 Local trace logs live in `~/Library/Logs/SkySteer/` and are never uploaded. They record timings, action names, counts, fixed reason codes, and the packaged build revision only — never API keys, screenshots, audio, transcripts, or task text.
+
+With **Prepare Plans Early** on and session recording off, each eligible reuse check writes one `plan_preparation_reused` or `plan_preparation_missed` event. Misses carry a fixed reason such as `scene_mismatch`. The events have no transcript offsets, coordinates, or task identifiers. To count them in one session, choose its `*-live-*.jsonl` file from the local log folder and replace the path below.
+
+```sh
+ovc_trace="/path/to/session-live-log.jsonl"
+awk '
+  /"event":"plan_preparation_reused"/ { reused++ }
+  /"event":"plan_preparation_missed"/ {
+    missed++
+    if (match($0, /"reason":"[^"]+"/)) reasons[substr($0, RSTART+10, RLENGTH-11)]++
+  }
+  END {
+    printf "Reused %d\nMissed %d\n", reused, missed
+    for (reason in reasons) print reason, reasons[reason]
+  }
+' "$ovc_trace"
+```
 
 ### Session recordings for review
 

@@ -31,6 +31,7 @@ import SkySteerCore
     @Published private(set) var talkPending = false
     @Published private(set) var continuousTalk = false
     @Published private(set) var starting = false
+    @Published private var checkingExecuteAccess = false
     /// Records subsequent tasks locally while turned on. Stays as the user left it, off until then.
     @Published private(set) var isRecording: Bool
     /// Live microphone RMS level (0...1) while listening.
@@ -43,6 +44,7 @@ import SkySteerCore
     @Published var talkKey: TalkKey { didSet { (backend.talkKey, talkKeySetting.key) = (talkKey, talkKey) } }
     private let talkKeySetting: TalkKeySetting
     @Published private var preferredHandsFreeSpeechMode: HandsFreeSpeechMode
+    @Published private(set) var preparePlansEarly: Bool
 
     private(set) var generation = 0
     /// The latest request to start a session. One still waiting for a permission is dropped when this moves on.
@@ -73,6 +75,7 @@ import SkySteerCore
         talkKey = backend.talkKey
         talkKeySetting = TalkKeySetting(backend.talkKey)
         preferredHandsFreeSpeechMode = backend.savedHandsFreeSpeechMode.flatMap(HandsFreeSpeechMode.init(rawValue:)) ?? .transcribe
+        preparePlansEarly = backend.preparePlansEarly
         isRecording = backend.recordsSessions
         recording.isOn = isRecording
     }
@@ -91,7 +94,12 @@ import SkySteerCore
         draft.provider == .openAI ? preferredHandsFreeSpeechMode : nil
     }
 
-    var canChangeHandsFreeSpeechMode: Bool { draft.provider == .openAI && mode == .idle }
+    var canChangeHandsFreeSpeechMode: Bool { draft.provider == .openAI && mode == .idle && !starting && !checkingExecuteAccess }
+
+    func setPreparePlansEarly(_ enabled: Bool) {
+        guard canChangeHandsFreeSpeechMode, handsFreeSpeechMode?.isContinuous == true else { return }
+        (preparePlansEarly, backend.preparePlansEarly) = (enabled, enabled)
+    }
 
     func setHandsFreeSpeechMode(_ choice: HandsFreeSpeechMode) {
         guard canChangeHandsFreeSpeechMode, choice != preferredHandsFreeSpeechMode else { return }
@@ -102,7 +110,10 @@ import SkySteerCore
     var hasLive: Bool { live != nil }
     var canTakeTask: Bool { hasLive }
     /// A session that still works is ended first, so its start is never pressed twice by accident.
-    var canStart: Bool { vision == .passed && (draft.provider != .local || detectedLocalCoordinates != nil) && !starting && !canTakeTask }
+    var canStart: Bool {
+        vision == .passed && (draft.provider != .local || detectedLocalCoordinates != nil)
+            && !starting && !checkingExecuteAccess && !canTakeTask
+    }
     var hasRequiredAccess: Bool { Permission.required.allSatisfy { permissions[$0] == true } }
     /// The user is busy with Open Voice Cursor, by task or by voice, so nothing may take the keyboard.
     var isBusy: Bool { hud.isActive || talking || talkPending || holding }
@@ -239,7 +250,7 @@ import SkySteerCore
     /// The one way to real input, and always the user's own press. Whether Execute is now running because of this call.
     @discardableResult
     func startExecute() async -> Bool {
-        guard !starting, !canTakeTask else { return false }
+        guard !starting, !checkingExecuteAccess, !canTakeTask else { return false }
         attempt += 1
         let request = attempt
         guard case .success = draft.config(environment: backend.environment) else {
@@ -247,16 +258,20 @@ import SkySteerCore
             return false
         }
         guard visionPassed() else { return false }
-        // One question per press: macOS shows each in its own window, and two at once hide each other.
-        for permission in Permission.required {
-            let granted = await check(permission, request: false)
-            guard request == attempt else { return false }
-            if granted { continue }
-            await check(permission, request: true)
-            guard request == attempt else { return false }
-            missingForExecute = permission
-            notice = Self.executeNeeds(permission)
-            return false
+        do {
+            checkingExecuteAccess = true
+            defer { checkingExecuteAccess = false }
+            // One question per press: macOS shows each in its own window, and two at once hide each other.
+            for permission in Permission.required {
+                let granted = await check(permission, request: false)
+                guard request == attempt else { return false }
+                if granted { continue }
+                await check(permission, request: true)
+                guard request == attempt else { return false }
+                missingForExecute = permission
+                notice = Self.executeNeeds(permission)
+                return false
+            }
         }
         // Another check may have started while macOS was asking.
         guard visionPassed(),
@@ -280,7 +295,9 @@ import SkySteerCore
                 DispatchQueue.main.async { MainActor.assumeIsolated { self?.receiveAudioLevel(level, generation: current) } }
             })
         do {
-            let run = try await backend.makeLive(LiveRequest(config: config, recording: recording, talkKey: talkKeySetting, capsule: capsule), callbacks: callbacks)
+            let prepare = preparePlansEarly && handsFreeSpeechMode?.isContinuous == true
+            let run = try await backend.makeLive(LiveRequest(config: config, recording: recording, talkKey: talkKeySetting,
+                                                             preparePlansEarly: prepare, capsule: capsule), callbacks: callbacks)
             guard current == generation else {
                 await run.shutdown()
                 return false
@@ -411,12 +428,12 @@ import SkySteerCore
         talkRequest += 1
         let request = talkRequest
         talkPending = true
-        if let choice = handsFreeSpeechMode, choice.isContinuous {
+        if let mode = handsFreeSpeechMode?.transportMode {
             continuousTalk = true
             (holding, heldVoice, unheard, notice) = (false, .idle, false, nil)
             audioLevel = 0
             syncVoiceActivity()
-            await live.startContinuousVoice(apiKey: key, decisions: choice == .liveWithDecisions, authorize: { [weak self] in
+            await live.startContinuousVoice(apiKey: key, mode: mode, authorize: { [weak self] in
                 guard let self, request == self.talkRequest else { return false }
                 let granted = await self.check(.microphone, request: false)
                 guard request == self.talkRequest, !Task.isCancelled else { return false }

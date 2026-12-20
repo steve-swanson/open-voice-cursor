@@ -7,6 +7,642 @@ final class ContinuousVoiceInputTests: XCTestCase {
     private let started = #"{"type":"session.started"}"#
     private let closed = #"{"type":"session.closed","reason":"close_requested"}"#
 
+    func testMinimalDelayRechecksADeferredPayloadOnceAfterReconciledItemEnd() async throws {
+        for itemEndsFirst in [true, false] {
+            let trial = Trial(minimalDelay: true)
+            let phrase = "Type return the library books"
+            await startMinimal(trial)
+            trial.socket.push(minimalDelta(1, phrase))
+            await waitUntil { await trial.classifier.inputs.count == 1 }
+            let strict = await trial.classifier.inputs.first
+            XCTAssertEqual(strict?.allowsDetachedCommaAppend, true)
+            if itemEndsFirst {
+                await finishMinimalItem(trial, text: phrase)
+                await waitUntil { trial.socket.awaitingMessage }
+                XCTAssertEqual(trial.requestTimes.count, 1, "The result of the in-flight strict check still matters")
+            }
+            await trial.classifier.answer(.init(kind: .wait, prefix: ""), request: 1)
+            await waitUntil { trial.outcomes == [.wait] }
+            if !itemEndsFirst {
+                XCTAssertEqual(trial.requestTimes.count, 1)
+                await finishMinimalItem(trial, text: phrase)
+            }
+            await waitUntil { await trial.classifier.inputs.count == 2 }
+            let ordinary = await trial.classifier.inputs.last
+            XCTAssertEqual(ordinary?.pending, phrase)
+            XCTAssertNil(ordinary?.allowsDetachedCommaAppend)
+            XCTAssertEqual(ordinary?.quietRecheck, false)
+            XCTAssertTrue(trial.instructions.isEmpty)
+            trial.socket.push(minimalFinal(phrase, event: "duplicate-final"))
+            await waitUntil { trial.socket.awaitingMessage }
+            await trial.classifier.answer(.init(kind: .append, prefix: phrase), request: 2)
+            await waitUntil { trial.instructions.map(\.text) == [phrase] }
+            try await Task.sleep(for: .milliseconds(60))
+            XCTAssertEqual(trial.requestTimes.count, 2)
+            XCTAssertEqual(trial.instructions.map(\.text), [phrase])
+            await trial.input.teardown()
+        }
+    }
+
+    func testMinimalDelayVerifiedItemEndCanUseTheInFlightStrictApprovalWithoutRecheck() async throws {
+        let trial = Trial(minimalDelay: true)
+        await startMinimal(trial)
+        let phrase = "Hide all guides"
+        trial.socket.push(minimalDelta(1, phrase))
+        await waitUntil { await trial.classifier.inputs.count == 1 }
+        await finishMinimalItem(trial, text: phrase)
+        await waitUntil { trial.socket.awaitingMessage }
+        XCTAssertEqual(trial.requestTimes.count, 1)
+        XCTAssertTrue(trial.instructions.isEmpty)
+        await trial.classifier.answer(.init(kind: .appendBeforeComma, prefix: phrase), request: 1)
+        await waitUntil { trial.instructions.map(\.text) == [phrase] }
+        trial.socket.push(minimalFinal(phrase, event: "duplicate-final"))
+        await waitUntil { trial.socket.awaitingMessage }
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(trial.requestTimes.count, 1)
+        XCTAssertEqual(trial.instructions.map(\.text), [phrase])
+        await trial.input.teardown()
+    }
+
+    func testMinimalDelayStopFencesTheOrdinaryRecheckAfterItemEnd() async {
+        let trial = Trial(minimalDelay: true)
+        await startMinimal(trial)
+        let phrase = "Type notes about the garden"
+        trial.socket.push(minimalDelta(1, phrase))
+        await answer(trial, 1, pending: phrase, kind: .wait)
+        await waitUntil { trial.outcomes == [.wait] }
+        await finishMinimalItem(trial, text: phrase)
+        await waitUntil { await trial.classifier.inputs.count == 2 }
+        trial.input.abort()
+        await trial.classifier.answer(.init(kind: .append, prefix: phrase), request: 2)
+        await trial.input.teardown()
+        XCTAssertTrue(trial.instructions.isEmpty)
+        XCTAssertEqual(trial.requestTimes.count, 2)
+    }
+
+    func testMinimalDelayItemEndDoesNotReopenACurrentClosedIgnore() async throws {
+        let trial = Trial(minimalDelay: true)
+        await startMinimal(trial)
+        let phrase = "The gallery closes at noon"
+        trial.socket.push(minimalDelta(1, phrase))
+        await answer(trial, 1, pending: phrase, kind: .ignore, prefix: phrase)
+        await waitUntil { trial.outcomes == [.ignore] }
+        await finishMinimalItem(trial, text: phrase)
+        await waitUntil { trial.socket.awaitingMessage }
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertEqual(trial.requestTimes.count, 1)
+        XCTAssertTrue(trial.instructions.isEmpty)
+        await trial.input.teardown()
+    }
+
+    func testMinimalDelayDetachedCommaReleasesOnlyTheAlreadyApprovedExactAppend() async {
+        let trial = Trial(minimalDelay: true)
+        let candidates = Recorder<ContinuousVoiceInput.PreparationCandidate>()
+        trial.input.onPreparationCandidate = { if let candidate = $0 { candidates.add(candidate) } }
+        await startMinimal(trial)
+        let first = "Hide the drawing guides"
+        let second = ", then enlarge the canvas."
+        trial.socket.push(minimalDelta(1, first))
+        await answer(trial, 1, pending: first, kind: .appendBeforeComma, prefix: first)
+        await waitUntil { trial.outcomes == [.held] }
+        XCTAssertTrue(trial.instructions.isEmpty)
+        let allowsDetachedComma = await trial.classifier.inputs.first?.allowsDetachedCommaAppend
+        XCTAssertEqual(allowsDetachedComma, true)
+
+        trial.socket.push(minimalDelta(2, ","))
+        await waitUntil { trial.instructions.map(\.text) == [first] }
+        XCTAssertEqual(trial.requestTimes.count, 1, "The comma releases the existing approval without another check")
+        XCTAssertEqual(candidates.all.map(\.text), [first], "The comma must not replace the exact preparation snapshot")
+        XCTAssertEqual(trial.instructions.map(\.endOffset), [first.utf8.count])
+
+        trial.socket.push(minimalDelta(3, String(second.dropFirst())))
+        await answer(trial, 2, pending: second, kind: .append, prefix: second)
+        await waitUntil { trial.instructions.map(\.text) == [first, second] }
+        XCTAssertEqual(trial.instructions.map(\.startOffset), [0, first.utf8.count])
+        XCTAssertEqual(trial.instructions.map(\.endOffset), [first.utf8.count, (first + second).utf8.count])
+        await trial.input.teardown()
+    }
+
+    func testMinimalDelayDetachedCommaRetainsTheLeadingSeparatorForASecondIndependentAppend() async {
+        let trial = Trial(minimalDelay: true)
+        await startMinimal(trial)
+        let first = "Toggle the grid"
+        let second = ", fit the drawing to the viewport"
+        trial.socket.push(minimalDelta(1, first))
+        await answer(trial, 1, pending: first, kind: .appendBeforeComma, prefix: first)
+        await waitUntil { trial.outcomes == [.held] }
+        trial.socket.push(minimalDelta(2, ","))
+        await waitUntil { trial.instructions.map(\.text) == [first] }
+
+        trial.socket.push(minimalDelta(3, String(second.dropFirst())))
+        await answer(trial, 2, pending: second, kind: .appendBeforeComma, prefix: second)
+        await waitUntil { trial.outcomes == [.held, .held] }
+        XCTAssertEqual(trial.instructions.map(\.text), [first])
+        let secondIsEligible = await trial.classifier.inputs.last?.allowsDetachedCommaAppend
+        XCTAssertEqual(secondIsEligible, true)
+
+        trial.socket.push(minimalDelta(4, ","))
+        await waitUntil { trial.instructions.map(\.text) == [first, second] }
+        XCTAssertEqual(trial.requestTimes.count, 2)
+        XCTAssertEqual(trial.instructions.map(\.startOffset), [0, first.utf8.count])
+        XCTAssertEqual(trial.instructions.map(\.endOffset), [first.utf8.count, (first + second).utf8.count])
+        await trial.input.teardown()
+    }
+
+    func testMinimalDelayDetachedCommaDoesNotUpgradeANegativeJudgment() async {
+        for phrase in ["Don't duplicate that layer", "Imagine rotating the canvas", "Read the margin if"] {
+            let trial = Trial(minimalDelay: true)
+            await startMinimal(trial)
+            trial.socket.push(minimalDelta(1, phrase))
+            await answer(trial, 1, pending: phrase, kind: .wait)
+            await waitUntil { trial.outcomes == [.wait] }
+            trial.socket.push(minimalDelta(2, ","))
+            await answer(trial, 2, pending: phrase + ",", kind: .wait)
+            await waitUntil { trial.outcomes == [.wait, .wait] }
+            XCTAssertTrue(trial.instructions.isEmpty)
+            await trial.input.teardown()
+        }
+    }
+
+    func testMinimalDelayRejectsDetachedCommaShortcutWithoutExactBoundaryEvidence() async {
+        let phrase = "Hide the drawing guides"
+        for (text, approval, suffix) in [
+            (phrase, VoiceBoundaryProposal.Kind.append, ","),
+            (phrase, .correction, ","),
+            (phrase, .appendBeforeComma, "."),
+            (phrase, .appendBeforeComma, ", unless the grid is locked"),
+            (phrase, .appendBeforeComma, "s"),
+            (phrase, .appendBeforeComma, "\u{301}"),
+            (phrase, .appendBeforeComma, "，"),
+            ("Set the canvas width to 120", .appendBeforeComma, ","),
+        ] {
+            let trial = Trial(minimalDelay: true)
+            await startMinimal(trial)
+            trial.socket.push(minimalDelta(1, text))
+            await answer(trial, 1, pending: text, kind: approval, prefix: text)
+            await waitUntil { trial.outcomes.count == 1 }
+            trial.socket.push(minimalDelta(2, suffix))
+            await answer(trial, 2, pending: text + suffix, kind: .wait)
+            XCTAssertTrue(trial.instructions.isEmpty, "\(approval.rawValue) with \(suffix.debugDescription)")
+            await trial.input.teardown()
+        }
+    }
+
+    func testMinimalDelayCommaDoesNotRescueAStaleOrSupersededApproval() async {
+        let text = "Restore the layout"
+        for lateReply in [false, true] {
+            let trial = Trial(minimalDelay: true)
+            await startMinimal(trial)
+            trial.socket.push(minimalDelta(1, text))
+            await waitUntil { await trial.classifier.inputs.count == 1 }
+            if !lateReply {
+                await trial.classifier.answer(.init(kind: .appendBeforeComma, prefix: text), request: 1)
+                await waitUntil { trial.outcomes == [.held] }
+                trial.socket.push(minimalDelta(2, " preview"))
+                await answer(trial, 2, pending: text + " preview", kind: .wait)
+            }
+            trial.socket.push(minimalDelta(lateReply ? 2 : 3, ","))
+            await waitUntil { trial.deltaOffsets.last == (text + (lateReply ? "," : " preview,")).utf8.count }
+            if lateReply {
+                await trial.classifier.answer(.init(kind: .appendBeforeComma, prefix: text), request: 1)
+                await waitUntil { trial.outcomes.contains(.stale) }
+            }
+            let finalCheck = lateReply ? 2 : 3
+            await waitUntil { await trial.classifier.inputs.count == finalCheck }
+            await trial.classifier.answer(.init(kind: .wait, prefix: ""), request: finalCheck)
+            await waitUntil { trial.outcomes.last == .wait }
+            XCTAssertTrue(trial.instructions.isEmpty)
+            await trial.input.teardown()
+        }
+    }
+
+    func testMinimalDelayCommaCannotReleaseAnExpiredOrAbortedApproval() async {
+        for abort in [true, false] {
+            let trial = Trial(minimalDelay: true, timing: .init(minimumInterval: .milliseconds(10),
+                                                             fallbackDelay: .milliseconds(15),
+                                                             pendingSpeechTimeout: .milliseconds(250)))
+            await startMinimal(trial)
+            let phrase = "Restore the layout"
+            trial.socket.push(minimalDelta(1, phrase))
+            await answer(trial, 1, pending: phrase, kind: .appendBeforeComma, prefix: phrase)
+            await waitUntil { trial.outcomes == [.held] }
+            if abort { trial.input.abort() }
+            else { await waitUntil { trial.failures == [.pendingSpeechExpired] } }
+            trial.socket.push(minimalDelta(2, ","))
+            await trial.input.teardown()
+            XCTAssertTrue(trial.instructions.isEmpty)
+        }
+    }
+
+    func testMinimalDelayHoldsAFastApprovalAcrossAnUnfinishedWord() async {
+        let trial = Trial(minimalDelay: true)
+        await startMinimal(trial)
+        let first = "Select the Sky"
+        let complete = first + "dive folder"
+        let next = " Rename the selection"
+        trial.socket.push(minimalDelta(1, first))
+        await answer(trial, 1, pending: first, kind: .append, prefix: first)
+        await waitUntil { trial.outcomes == [.held] }
+        XCTAssertTrue(trial.instructions.isEmpty)
+
+        trial.socket.push(minimalDelta(2, "dive folder"))
+        // Even a newer approval for the prefix must not split the now-visible word.
+        await answer(trial, 2, pending: complete, kind: .append, prefix: first)
+        await waitUntil { trial.outcomes == [.held, .wait] }
+        XCTAssertTrue(trial.instructions.isEmpty)
+        trial.socket.push(minimalDelta(3, next))
+        await answer(trial, 3, pending: complete + next, kind: .append, prefix: complete)
+        await waitUntil { trial.instructions.map(\.text) == [complete] }
+        let eligibleSplit = await trial.classifier.inputs[2].allowsDetachedCommaAppend
+        XCTAssertEqual(eligibleSplit, true, "A shorter independent append keeps the ordinary split rule")
+        await answer(trial, 4, pending: next, kind: .append, prefix: next)
+        await waitUntil { trial.outcomes == [.held, .wait, .append, .held] }
+        XCTAssertEqual(trial.instructions.count, 1)
+        await finishMinimalItem(trial, text: complete + next)
+        await waitUntil { trial.instructions.map(\.text) == [complete, next] }
+        XCTAssertEqual(trial.instructions.map(\.startOffset), [0, complete.utf8.count])
+        await trial.input.teardown()
+    }
+
+    func testMinimalDelayWhitespaceReleasesAnAppendAndCorrectionWaitsForTheReconciledItem() async {
+        let trial = Trial(minimalDelay: true)
+        await startMinimal(trial)
+        let append = "Collapse the left sidebar"
+        let partial = " Instead show the Mar"
+        let correction = partial + "ket folder"
+        trial.socket.push(minimalDelta(1, append))
+        await answer(trial, 1, pending: append, kind: .append, prefix: append)
+        await waitUntil { trial.outcomes == [.held] }
+        trial.socket.push(minimalDelta(2, " "))
+        await waitUntil { trial.instructions.map(\.text) == [append] }
+        trial.socket.push(minimalDelta(3, String(partial.dropFirst())))
+        await answer(trial, 2, pending: partial, kind: .correction, prefix: partial)
+        await waitUntil { trial.outcomes == [.held, .held] }
+        trial.socket.push(minimalDelta(4, "ket folder"))
+        await answer(trial, 3, pending: correction, kind: .correction, prefix: correction)
+        await waitUntil { trial.outcomes == [.held, .held, .held] }
+        XCTAssertEqual(trial.instructions.map(\.text), [append])
+        await finishMinimalItem(trial, text: append + correction)
+        await waitUntil {
+            trial.events.all.contains { if case .correction(let instruction) = $0 { return instruction.text == correction }; return false }
+        }
+        XCTAssertEqual(trial.instructions.map(\.text), [append, correction])
+        await trial.input.teardown()
+    }
+
+    func testMinimalDelayDiscardsHeldApprovalWhenTheFinalTranscriptDisagrees() async {
+        let trial = Trial(minimalDelay: true)
+        await startMinimal(trial)
+        let phrase = "Find the archive folder"
+        trial.socket.push(minimalDelta(1, phrase))
+        await answer(trial, 1, pending: phrase, kind: .append, prefix: phrase)
+        await waitUntil { trial.outcomes == [.held] }
+        await finishMinimalItem(trial, text: "Find the active folder")
+        await waitUntil { trial.failures == [.invalidTranscript] }
+        XCTAssertTrue(trial.instructions.isEmpty)
+        await trial.input.teardown()
+    }
+
+    func testMinimalDelayExpiryCannotAuthorizeAHeldApproval() async {
+        let trial = Trial(minimalDelay: true, timing: .init(minimumInterval: .milliseconds(10),
+                                                         fallbackDelay: .milliseconds(15),
+                                                         pendingSpeechTimeout: .milliseconds(250)))
+        await startMinimal(trial)
+        let phrase = "Find the archive folder"
+        trial.socket.push(minimalDelta(1, phrase))
+        await answer(trial, 1, pending: phrase, kind: .append, prefix: phrase)
+        await waitUntil { trial.outcomes == [.held] }
+        await waitUntil { trial.failures == [.pendingSpeechExpired] }
+        trial.socket.push(minimalDelta(2, " "))
+        await trial.input.teardown()
+        XCTAssertTrue(trial.instructions.isEmpty)
+    }
+
+    private func startMinimal(_ trial: Trial) async {
+        trial.input.start()
+        trial.socket.push(#"{"type":"session.updated","session":{"type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"gpt-live-transcribe","delay":"minimal"},"turn_detection":null}}}}"#)
+        await waitUntil { trial.audio.starts == 1 }
+    }
+
+    private func minimalDelta(_ id: Int, _ text: String) -> String {
+        TranscriptionProtocol.json(["type": "conversation.item.input_audio_transcription.delta",
+                                    "event_id": "delta-\(id)", "item_id": "first", "delta": text])
+    }
+
+    private func finishMinimalItem(_ trial: Trial, text: String) async {
+        trial.audio.feed(pcm(loud: true, seconds: 0.1))
+        trial.audio.feed(pcm(loud: false, seconds: 0.8))
+        await waitUntil { trial.socket.sentTypes.last == "input_audio_buffer.commit" }
+        trial.socket.push(#"{"type":"input_audio_buffer.committed","event_id":"commit","item_id":"first"}"#)
+        trial.socket.push(minimalFinal(text))
+    }
+
+    private func minimalFinal(_ text: String, event: String = "final") -> String {
+        TranscriptionProtocol.json(["type": "conversation.item.input_audio_transcription.completed",
+                                    "event_id": event, "item_id": "first", "transcript": text])
+    }
+
+    func testNewRevisionCanCommitWhileAnOlderRequestRemainsInFlight() async {
+        let trial = Trial(timing: .init(minimumInterval: .milliseconds(150), fallbackDelay: .milliseconds(65)))
+        await start(trial)
+        let partial = "Fixture"
+        let suffix = " completed."
+        trial.socket.push(delta(1, partial))
+        await waitUntil { await trial.classifier.inputs.count == 1 }
+        trial.socket.push(delta(2, suffix))
+        await waitUntil(0.4) { await trial.classifier.inputs.count == 2 }
+        guard await trial.classifier.inputs.count == 2 else {
+            await trial.classifier.answer(.init(kind: .wait, prefix: ""))
+            await finish(trial)
+            return
+        }
+
+        await trial.classifier.answer(.init(kind: .append, prefix: partial + suffix), request: 2)
+        await waitUntil { trial.instructions.map(\.text) == [partial + suffix] }
+        await trial.classifier.answer(.init(kind: .wait, prefix: ""), request: 1)
+        await waitUntil { trial.outcomes == [.append, .stale] }
+        XCTAssertEqual(trial.instructions.map(\.text), [partial + suffix])
+        await finish(trial)
+    }
+
+    func testDefaultChecksCoalescedWordsWithin400MillisecondsWithoutADecision() async {
+        for decisions in [false, true] {
+            let trial = Trial(decisions: decisions, timing: .init())
+            await start(trial)
+            trial.socket.push(delta(1, "Fixture"))
+            trial.socket.push(delta(2, " completed."))
+            await waitUntil(0.4) { await trial.classifier.inputs.count == 1 }
+            let inputs = await trial.classifier.inputs
+            XCTAssertEqual(inputs.map(\.pending), ["Fixture completed."])
+            await trial.classifier.answer(.init(kind: .wait, prefix: ""))
+            await finish(trial)
+        }
+    }
+
+    func testBudgetWaitsWithoutPollingAndChecksTheNewestRevisionEvenWithDecisions() async throws {
+        let timing = ContinuousVoiceInput.Timing(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(20),
+                                                 burstCapacity: 2, tokenInterval: .milliseconds(300))
+        let trial = Trial(decisions: true, timing: timing)
+        await start(trial)
+        trial.socket.push(delta(1, "Fixture"))
+        await answer(trial, 1, pending: "Fixture", kind: .wait)
+        trial.socket.push(delta(2, " α"))
+        await answer(trial, 2, pending: "Fixture α", kind: .wait)
+        trial.socket.push(delta(3, " β"))
+        trial.socket.push(decision("queued", source: 3))
+        trial.socket.push(delta(4, " γ."))
+        trial.socket.push(decision("newest", source: 4))
+        await waitUntil { trial.deltaOffsets.count == 4 && trial.budgetDeferrals.count == 1 }
+        try await Task.sleep(for: .milliseconds(90))
+        let countWhileDeferred = await trial.classifier.inputs.count
+        XCTAssertEqual(countWhileDeferred, 2)
+        XCTAssertEqual(trial.budgetDeferrals.count, 1)
+        await answer(trial, 3, pending: "Fixture α β γ.", kind: .append, prefix: "Fixture α β γ.")
+        await waitUntil { trial.instructions.map(\.text) == ["Fixture α β γ."] }
+        let eligible = try XCTUnwrap(trial.budgetDeferrals.first)
+        let dispatched = try XCTUnwrap(trial.requestTimes.last)
+        XCTAssertGreaterThanOrEqual(dispatched, eligible)
+        await finish(trial)
+    }
+
+    func testPreparationOffersExactPendingWordsDuringClassifierCooldown() async throws {
+        let timing = ContinuousVoiceInput.Timing(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(20),
+                                                 burstCapacity: 1, tokenInterval: .milliseconds(350))
+        let trial = Trial(timing: timing)
+        let offers = Recorder<ContinuousVoiceInput.PreparationCandidate?>()
+        trial.input.onPreparationCandidate = { offers.add($0) }
+        await start(trial)
+        let original = "Fixture one."
+        trial.socket.push(delta(1, original))
+        await answer(trial, 1, pending: original, kind: .append, prefix: original)
+        await waitUntil { trial.instructions.count == 1 }
+        let next = " Fixture two"
+        trial.socket.push(delta(2, next))
+        await waitUntil { trial.budgetDeferrals.count == 1 }
+        let candidate = try XCTUnwrap(offers.all.compactMap { $0 }.last)
+        XCTAssertTrue(candidate.text.utf8.elementsEqual(next.utf8))
+        XCTAssertEqual(candidate.startOffset, original.utf8.count)
+        XCTAssertEqual(candidate.endOffset, original.utf8.count + next.utf8.count)
+        trial.socket.push(delta(3, "."))
+        await waitUntil { offers.all.compactMap { $0 }.last?.text == next + "." }
+        let punctuated = try XCTUnwrap(offers.all.compactMap { $0 }.last)
+        XCTAssertEqual(punctuated.evidence, .terminal)
+        XCTAssertEqual(punctuated.unpunctuatedEndOffset, candidate.endOffset)
+        XCTAssertEqual(punctuated.endOffset, candidate.endOffset + 1)
+        let checks = await trial.classifier.inputs.count
+        XCTAssertEqual(checks, 1)
+        trial.input.abort()
+        XCTAssertTrue(offers.all.last.map { $0 == nil } ?? false)
+        await finish(trial)
+    }
+
+    func testPreparationCadenceStartsAtActualWordsAndKeepsAWordsAndPunctuationDeltaIntact() async throws {
+        let trial = Trial()
+        let offers = Recorder<ContinuousVoiceInput.PreparationCandidate?>()
+        trial.input.onPreparationCandidate = { offers.add($0) }
+        await start(trial)
+        try await Task.sleep(for: .milliseconds(310))
+        trial.socket.push(delta(1, "Fixture"))
+        await answer(trial, 1, pending: "Fixture", kind: .wait)
+        XCTAssertEqual(offers.all.compactMap { $0 }.last?.evidence, .words)
+        try await Task.sleep(for: .milliseconds(290))
+        trial.socket.push(delta(2, " with a"))
+        await answer(trial, 2, pending: "Fixture with a", kind: .wait)
+        XCTAssertEqual(offers.all.compactMap { $0 }.last?.evidence, .spaced)
+        trial.socket.push(delta(3, " qualifier."))
+        await answer(trial, 3, pending: "Fixture with a qualifier.", kind: .wait)
+        let ended = try XCTUnwrap(offers.all.compactMap { $0 }.last)
+        XCTAssertEqual(ended.evidence, .terminal)
+        XCTAssertEqual(ended.text, "Fixture with a qualifier.")
+        XCTAssertNil(ended.unpunctuatedEndOffset)
+        await finish(trial)
+    }
+
+    func testPreparationPrefersTheExactWordsBeforeAStandaloneCommaAfterAConfirmedAppend() async throws {
+        let trial = Trial()
+        let offers = Recorder<ContinuousVoiceInput.PreparationCandidate?>()
+        trial.input.onPreparationCandidate = { offers.add($0) }
+        await start(trial)
+        let first = "Open the fixturé"
+        let followUp = " select the next panel"
+        let later = " and show the next fixture"
+        trial.socket.push(delta(1, first + followUp))
+        await answer(trial, 1, pending: first + followUp, kind: .wait)
+        trial.socket.push(delta(2, ","))
+        trial.socket.push(delta(3, later))
+        await waitUntil { trial.deltaOffsets.count == 3 }
+        let comma = try XCTUnwrap(offers.all.compactMap { $0 }.first { $0.evidence == .punctuation })
+        XCTAssertEqual(comma.text, first + followUp + ",")
+        XCTAssertEqual(comma.unpunctuatedEndOffset, (first + followUp).utf8.count)
+        await answer(trial, 2, pending: first + followUp + "," + later, kind: .append, prefix: first)
+        await waitUntil { trial.instructions.count == 1 }
+        let candidate = try XCTUnwrap(trial.input.recentPreparationCandidate())
+        XCTAssertEqual(candidate.text, followUp)
+        XCTAssertEqual(candidate.startOffset, first.utf8.count)
+        XCTAssertEqual(candidate.endOffset, comma.endOffset - 1)
+        XCTAssertLessThanOrEqual(candidate.observedAt, comma.observedAt)
+        await answer(trial, 3, pending: followUp + "," + later, kind: .correction, prefix: followUp + ",")
+        await waitUntil { trial.instructions.count == 2 }
+        XCTAssertNil(trial.input.recentPreparationCandidate())
+        await finish(trial)
+    }
+
+    func testExpiryAndStopFenceABudgetDeferredCheck() async throws {
+        for expires in [true, false] {
+            let timing = ContinuousVoiceInput.Timing(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(20),
+                                                     pendingSpeechTimeout: expires ? .milliseconds(115) : .seconds(2),
+                                                     burstCapacity: 1, tokenInterval: .milliseconds(350))
+            let trial = Trial(timing: timing)
+            await start(trial)
+            trial.socket.push(delta(1, "Fixture α."))
+            await answer(trial, 1, pending: "Fixture α.", kind: .append, prefix: "Fixture α.")
+            await waitUntil { trial.instructions.count == 1 }
+            trial.socket.push(delta(2, " Fixture β."))
+            await waitUntil { trial.budgetDeferrals.count == 1 }
+            if expires {
+                await waitUntil { trial.failures == [.pendingSpeechExpired] }
+            } else {
+                trial.input.abort()
+            }
+            let sealedCount = trial.events.all.count
+            try await Task.sleep(for: .milliseconds(370))
+            let checks = await trial.classifier.inputs.count
+            XCTAssertEqual(checks, 1)
+            XCTAssertEqual(trial.events.all.count, sealedCount)
+            await finish(trial)
+        }
+    }
+
+    func testNewWordsReplaceScopeVerificationWhileItWaitsForABudgetToken() async {
+        let timing = ContinuousVoiceInput.Timing(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(20),
+                                                 burstCapacity: 2, tokenInterval: .milliseconds(300))
+        let trial = Trial(timing: timing)
+        await start(trial)
+        let ignored = "Fixture α."
+        let action = " Fixture β"
+        trial.socket.push(delta(1, ignored + action))
+        await answer(trial, 1, pending: ignored + action, kind: .ignore, prefix: ignored)
+        await answer(trial, 2, pending: ignored + action, kind: .freshAppend, prefix: ignored + action)
+        await waitUntil { trial.budgetDeferrals.count == 1 }
+        let qualifier = " from the older fixture."
+        trial.socket.push(delta(2, qualifier))
+        await answer(trial, 3, pending: ignored + action + qualifier, kind: .wait)
+        await waitUntil { trial.outcomes == [.ignore, .wait, .wait] }
+        XCTAssertTrue(trial.instructions.isEmpty)
+        await finish(trial)
+    }
+
+    func testBurstKeepsTwoRequestsAndUsesTheNewestPendingRevisionWhenASlotFrees() async throws {
+        let trial = Trial()
+        await start(trial)
+        let fragments = ["Fixture", " α", " β", " γ", " δ."]
+        for (index, fragment) in fragments.prefix(2).enumerated() {
+            trial.socket.push(delta(index + 1, fragment))
+            await waitUntil { await trial.classifier.inputs.count == index + 1 }
+        }
+        for (index, fragment) in fragments.dropFirst(2).enumerated() {
+            trial.socket.push(delta(index + 3, fragment))
+        }
+        await waitUntil { trial.deltaOffsets.count == fragments.count }
+        try await Task.sleep(for: .milliseconds(75))
+        let countWhileFull = await trial.classifier.inputs.count
+        XCTAssertEqual(countWhileFull, 2)
+
+        // A failed obsolete request must neither consume speech nor spend the current revision's retry.
+        await trial.classifier.fail(request: 2)
+        await waitUntil { await trial.classifier.inputs.count == 3 }
+        let newest = await trial.classifier.inputs.last
+        XCTAssertEqual(newest?.pending, fragments.joined())
+        await trial.classifier.fail(request: 3)
+        await waitUntil { await trial.classifier.inputs.count == 4 }
+        let retry = await trial.classifier.inputs.last
+        XCTAssertEqual(retry?.pending, fragments.joined())
+
+        // Neither of the outstanding requests can publish after Stop.
+        trial.input.abort()
+        let countAtStop = trial.events.all.count
+        await trial.classifier.answer(.init(kind: .cancel, prefix: fragments[0]), request: 1)
+        await trial.classifier.answer(.init(kind: .append, prefix: fragments.joined()), request: 4)
+        await finish(trial)
+        XCTAssertEqual(trial.events.all.count, countAtStop)
+        XCTAssertEqual(trial.outcomes, [.stale, .failed])
+        XCTAssertTrue(trial.failures.isEmpty)
+        XCTAssertTrue(trial.instructions.isEmpty)
+    }
+
+    func testSlowReliefFencesTheOldestResultAndRetainsItsSlotUntilItReturns() async throws {
+        let trial = Trial()
+        await start(trial)
+        let first = "Fixture alpha."
+        let second = " Fixture beta"
+        let latest = " with the full qualifier."
+        trial.socket.push(delta(1, first + second))
+        await waitUntil { await trial.classifier.inputs.count == 1 }
+        trial.socket.push(delta(2, " more"))
+        await waitUntil { await trial.classifier.inputs.count == 2 }
+        trial.socket.push(delta(3, latest))
+        await waitUntil { trial.outcomes == [.superseded] }
+        XCTAssertEqual(trial.requestTimes.count, 2, "A cancellation-ignoring request still occupies its slot")
+        await trial.classifier.answer(.init(kind: .append, prefix: first), request: 1)
+        await waitUntil { await trial.classifier.inputs.count == 3 }
+        XCTAssertTrue(trial.instructions.isEmpty)
+        let full = first + second + " more" + latest
+        let newest = await trial.classifier.inputs.last?.pending
+        XCTAssertEqual(newest, full)
+        await trial.classifier.answer(.init(kind: .append, prefix: full), request: 3)
+        await waitUntil { trial.instructions.map(\.text) == [full] }
+        await trial.classifier.answer(.init(kind: .cancel, prefix: first), request: 2)
+        await finish(trial)
+    }
+
+    func testEarlierClearPrefixCommitsAndFencesChecksOfTheConsumedContext() async {
+        let trial = Trial()
+        await start(trial)
+        let first = "Fixture α."
+        let second = " Fixture β."
+        let tail = " Fixture γ."
+        trial.socket.push(delta(1, first + second))
+        await waitUntil { await trial.classifier.inputs.count == 1 }
+        trial.socket.push(delta(2, tail))
+        await waitUntil { await trial.classifier.inputs.count == 2 }
+        await trial.classifier.answer(.init(kind: .append, prefix: first), request: 1)
+        await waitUntil { trial.instructions.map(\.text) == [first] }
+        await waitUntil { await trial.classifier.inputs.count == 3 }
+
+        await trial.classifier.answer(.init(kind: .correction, prefix: first), request: 2)
+        await waitUntil { trial.outcomes == [.append, .stale] }
+        await answer(trial, 3, pending: second + tail, kind: .append, prefix: second)
+        await answer(trial, 4, pending: tail, kind: .append, prefix: tail)
+        await waitUntil { trial.instructions.map(\.text) == [first, second, tail] }
+        XCTAssertEqual(trial.outcomes, [.append, .stale, .append, .append])
+        await finish(trial)
+    }
+
+    func testNewWordsAndGraphemesFenceWholeSnapshotResultsButASCIIWhitespaceDoesNot() async {
+        for suffix in [" from yesterday", "\u{301}", ".", " \n"] {
+            let trial = Trial()
+            await start(trial)
+            let words = "Fixture Cafe"
+            trial.socket.push(delta(1, words))
+            await waitUntil { await trial.classifier.inputs.count == 1 }
+            trial.socket.push(delta(2, suffix))
+            await waitUntil { await trial.classifier.inputs.count == 2 }
+            await trial.classifier.answer(.init(kind: .append, prefix: words), request: 1)
+            if suffix == " \n" {
+                await waitUntil { trial.instructions.map(\.text) == [words] }
+                await trial.classifier.answer(.init(kind: .append, prefix: words + suffix), request: 2)
+                await waitUntil { trial.outcomes == [.append, .stale] }
+                XCTAssertEqual(trial.instructions.map(\.text), [words])
+            } else {
+                await waitUntil { trial.outcomes == [.stale] }
+                await trial.classifier.answer(.init(kind: .wait, prefix: ""), request: 2)
+                await waitUntil { trial.outcomes == [.stale, .wait] }
+                XCTAssertTrue(trial.instructions.isEmpty)
+            }
+            await finish(trial)
+        }
+    }
+
     func testConsumesFiveInstructionsDuringOneOpenAudioStreamInBothModes() async throws {
         for decisions in [false, true] {
             let trial = Trial(decisions: decisions)
@@ -532,7 +1168,7 @@ final class ContinuousVoiceInputTests: XCTestCase {
 
     func testLongClosedChatBoundsVerbatimRepliesAndPreservesScopeAndOffsets() async throws {
         let trial = Trial(timing: .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15),
-                                        quietPeriod: .zero))
+                                        quietPeriod: .zero, tokenInterval: .milliseconds(10)))
         await start(trial)
         let chat = " The café was busy. A family 👩‍👩‍👧‍👦 shared a table by the window."
         var transcript = ""
@@ -871,9 +1507,10 @@ private final class Trial {
     let events = Recorder<ContinuousVoiceInput.Event>()
     let input: ContinuousVoiceInput
 
-    init(decisions: Bool = false, timing: ContinuousVoiceInput.Timing =
+    init(decisions: Bool = false, minimalDelay: Bool = false, timing: ContinuousVoiceInput.Timing =
          .init(minimumInterval: .milliseconds(10), fallbackDelay: .milliseconds(15))) {
-        input = ContinuousVoiceInput(audio: audio, socket: socket, classifier: classifier, decisions: decisions,
+        let mode: ContinuousVoiceInput.TransportMode = minimalDelay ? .minimalDelay : (decisions ? .liveWithDecisions : .live)
+        input = ContinuousVoiceInput(audio: audio, socket: socket, classifier: classifier, mode: mode,
                                      timing: timing, observe: { [events] in events.add($0) })
     }
 
@@ -891,7 +1528,15 @@ private final class Trial {
     }
 
     var outcomes: [ContinuousVoiceInput.BoundaryOutcome] {
-        events.all.compactMap { if case .metric(.boundaryResult(_, let outcome, _)) = $0 { return outcome }; return nil }
+        events.all.compactMap { if case .metric(.boundaryResult(_, _, let outcome, _)) = $0 { return outcome }; return nil }
+    }
+
+    var budgetDeferrals: [ContinuousClock.Instant] {
+        events.all.compactMap { if case .metric(.budgetDeferred(_, let due)) = $0 { return due }; return nil }
+    }
+
+    var requestTimes: [ContinuousClock.Instant] {
+        events.all.compactMap { if case .metric(.boundaryRequest(_, _, let at)) = $0 { return at }; return nil }
     }
 
     var commits: [Int] {
@@ -905,19 +1550,23 @@ private final class Trial {
 
 private actor HeldClassifier: VoiceBoundaryClassifier {
     private(set) var inputs: [VoiceBoundaryInput] = []
-    private var pending: CheckedContinuation<VoiceBoundaryProposal, Never>?
+    private var pending: [Int: CheckedContinuation<VoiceBoundaryProposal, Error>] = [:]
 
-    func classify(_ input: VoiceBoundaryInput) async -> VoiceBoundaryProposal {
+    func classify(_ input: VoiceBoundaryInput) async throws -> VoiceBoundaryProposal {
         inputs.append(input)
-        return await withCheckedContinuation {
-            XCTAssertNil(pending, "Only one boundary check may be in flight")
-            pending = $0
+        let number = inputs.count
+        return try await withCheckedThrowingContinuation {
+            XCTAssertLessThan(pending.count, 2, "At most two boundary checks may be in flight")
+            pending[number] = $0
         }
     }
 
-    func answer(_ proposal: VoiceBoundaryProposal) {
-        let continuation = pending
-        pending = nil
-        continuation?.resume(returning: proposal)
+    func answer(_ proposal: VoiceBoundaryProposal, request: Int? = nil) {
+        guard let number = request ?? pending.keys.min() else { return }
+        pending.removeValue(forKey: number)?.resume(returning: proposal)
+    }
+
+    func fail(request: Int) {
+        pending.removeValue(forKey: request)?.resume(throwing: URLError(.timedOut))
     }
 }

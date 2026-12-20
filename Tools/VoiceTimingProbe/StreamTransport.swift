@@ -31,7 +31,7 @@ final class ScriptedTranscription: TranscriptionSocket, @unchecked Sendable {
     private var speaking = false
 
     init(_ stimulus: ContinuousStimulus, combined: Bool = false) {
-        let clauses = BrowserStep.allCases.map(\.speech)
+        let clauses = stimulus.scenario.clauses
         if combined {
             finals = [(stimulus.starts[0], stimulus.ends[clauses.count - 1], clauses.joined(separator: " "))]
         } else {
@@ -73,9 +73,10 @@ final class ScriptedTranscription: TranscriptionSocket, @unchecked Sendable {
     func close() { inbox.close() }
 }
 
-/// Same Responses connection boundary in both modes. Live mode permits exactly one response.create and
-/// never falls back to HTTPS. The fake plans from current instructions and continues its own unsent commands.
+/// The paid path bounds response.create attempts and never falls back to HTTPS.
+/// The fake plans from current instructions and continues its own unsent commands.
 final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
+    static let shortBudget = 6
     private static let commandLimit: Int = {
         let options = LiveOptions()
         return min(options.maxCommandsPerTurn, options.profile.maxCommandsPerTurn)
@@ -84,6 +85,9 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
     private let socket: (any ResponsesChannel)?
     private let inbox = ProbeInbox()
     private let observer: StreamObserver
+    private let scenario: StreamScenario
+    private let paidBudget: Int
+    private let preparation: Bool
     private let lock = NSLock()
     private var connections = 0
     private var number = 0
@@ -91,13 +95,20 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
     private var run: Int?
     private var unsent: [String: [String]] = [:]
 
-    convenience init(key: String?, observer: StreamObserver) throws {
-        try self.init(socket: key.map { try ResponsesSocket(apiKey: $0) }, observer: observer)
+    convenience init(key: String?, observer: StreamObserver, scenario: StreamScenario = .five, multiStep: Bool = false,
+                     preparation: Bool = false) throws {
+        try self.init(socket: key.map { try ResponsesSocket(apiKey: $0) }, observer: observer, scenario: scenario,
+                      multiStep: multiStep, preparation: preparation)
     }
 
-    init(socket: (any ResponsesChannel)?, observer: StreamObserver) {
+    init(socket: (any ResponsesChannel)?, observer: StreamObserver, scenario: StreamScenario = .five, multiStep: Bool = false,
+         preparation: Bool = false) {
+        precondition(!multiStep || scenario == .short)
         self.socket = socket
         self.observer = observer
+        self.scenario = scenario
+        self.preparation = preparation
+        paidBudget = multiStep ? Self.shortBudget : 1
     }
 
     func connect() throws -> any ResponsesChannel {
@@ -125,9 +136,17 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
             throw ProviderError.invalidResponse("Unexpected planner request.")
         }
         let input = request["input"] as? [[String: Any]] ?? []
-        let labels = Self.currentLabels(in: input)
+        let labels = Self.currentLabels(in: input, scenario: scenario)
         let (response, commands) = try lock.withLock {
-            if socket != nil, number == 1 {
+            if preparation {
+                guard number == 0 else { throw ProviderError.cancelled }
+                number += 1
+                guard observer.preparationSend() else { throw ProviderError.cancelled }
+                let response = "probe-prepared"
+                let commands = socket == nil ? scriptedCommands(labels, input: input, response: response, parent: nil) : []
+                return (response, commands)
+            }
+            if socket != nil, number >= paidBudget {
                 observer.plannerCapped()
                 throw ProviderError.cancelled
             }
@@ -141,17 +160,18 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
         }
         if let socket {
             do { try await socket.send(text) } catch {
-                observer.reason("planner_send_" + ProviderError.from(error).code)
+                if !preparation { observer.reason("planner_send_" + ProviderError.from(error).code) }
                 throw error
             }
-            observer.sent()
+            if !preparation { observer.sent() }
             return
         }
 
         try inbox.push(["type": "response.output_text.delta", "stream_id": lane, "item_id": response,
                         "content_index": 0, "delta": (commands + [""]).joined(separator: "\n")])
-        try inbox.push(["type": "response.completed", "stream_id": lane, "response": ["id": response]])
-        observer.sent()
+        let terminal = preparation ? ["id": response, "status": "completed"] : ["id": response]
+        try inbox.push(["type": "response.completed", "stream_id": lane, "response": terminal])
+        if !preparation { observer.sent() }
     }
 
     // Called under the planner lock so a run change cannot race with consuming a remainder.
@@ -186,13 +206,13 @@ final class ProbePlanner: ResponsesChannel, @unchecked Sendable {
 
     /// Current instructions are the trailing run of instruction messages before the current screen.
     /// Earlier history and verification prompts cannot supply commands. Preserve per-message order and repeats.
-    static func currentLabels(in input: [[String: Any]]) -> [BrowserStep] {
+    static func currentLabels(in input: [[String: Any]], scenario: StreamScenario = .five) -> [BrowserStep] {
         let history = historyBeforeScreen(input)
         let latest = history.reversed().prefix { message in
             guard message["role"] as? String == "user", let body = message["content"] as? String else { return false }
             return body.hasPrefix("Instruction: ") || body.hasPrefix("New words from the user: ")
         }
-        return latest.reversed().flatMap { BrowserStep.labels(in: $0["content"] as? String ?? "") }
+        return latest.reversed().flatMap { BrowserStep.labels(in: $0["content"] as? String ?? "", scenario: scenario) }
     }
 
     func receive() async throws -> String {

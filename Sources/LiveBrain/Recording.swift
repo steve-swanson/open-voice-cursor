@@ -19,6 +19,7 @@ public final class RecordingSwitch: @unchecked Sendable {
 
     /// Changes each time the switch goes on, so a task begun before an off and on again stays unrecorded.
     var generation: Int? { lock.withLock { on ? turnedOn : nil } }
+    var preparationGeneration: Int? { lock.withLock { on ? nil : turnedOn } }
 }
 
 /// What a session did, for someone reviewing it later: the words, every picture sent, the model's raw replies, every
@@ -32,6 +33,7 @@ public final class SessionRecorder: @unchecked Sendable {
     static let format = 1
 
     private let toggle: RecordingSwitch
+    var preparationGeneration: Int? { toggle.preparationGeneration }
     private let folder: String
     private let meta: [String: Any]
     private let name: String

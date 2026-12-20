@@ -65,6 +65,11 @@ public final class LiveRunLog: @unchecked Sendable {
         file.write(data)
     }
 
+    func planPreparation(miss: PlanPreparationDiagnostic.Miss?) {
+        if let miss { write("plan_preparation_missed", ["reason": miss.rawValue]) }
+        else { write("plan_preparation_reused") }
+    }
+
     /// `frame` is the one the model had; `current` the newest in memory when the command started.
     /// `position` counts earlier commands of the same response, whose own effects also change the screen.
     /// `stale` says the screen changed somewhere, not that the command was refused.

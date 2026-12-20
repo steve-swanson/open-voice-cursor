@@ -9,18 +9,21 @@ final class AudioMeter: TranscriptionSocket, @unchecked Sendable {
         var frames = 0
         var attemptedFrames = 0
         var lag: Duration = .zero
+        var markerSends: [Int: ContinuousClock.Instant] = [:]
     }
 
     private let lock = NSLock()
     private let socket: any TranscriptionSocket
     private let appendType: String
     private let pair: PairedAudio
+    private let markers: Set<Int>
     private var count = Snapshot()
 
-    init(socket: any TranscriptionSocket, appendType: String, pair: PairedAudio) {
+    init(socket: any TranscriptionSocket, appendType: String, pair: PairedAudio, markers: Set<Int> = []) {
         self.socket = socket
         self.appendType = appendType
         self.pair = pair
+        self.markers = markers
     }
 
     var snapshot: Snapshot { lock.withLock { count } }
@@ -42,6 +45,7 @@ final class AudioMeter: TranscriptionSocket, @unchecked Sendable {
         lock.withLock {
             count.frames += 1
             count.bytes += pcm.count
+            if markers.contains(count.bytes) { count.markerSends[count.bytes] = at }
             let deadline = origin + PairedAudio.duration(bytes: count.bytes)
             count.lag = max(count.lag, deadline.duration(to: at))
         }

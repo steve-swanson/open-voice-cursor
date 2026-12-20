@@ -59,7 +59,7 @@ enum Permission: String, CaseIterable, Identifiable {
     func continueTask()
     /// Replaces any earlier voice. Throws when it was closed or replaced before the microphone opened.
     func startVoice(apiKey: String, onStatus: @escaping @Sendable (VoiceStatus) -> Void) async throws
-    func startContinuousVoice(apiKey: String, decisions: Bool, authorize: @escaping @MainActor () async -> Bool,
+    func startContinuousVoice(apiKey: String, mode: ContinuousVoiceInput.TransportMode, authorize: @escaping @MainActor () async -> Bool,
                               onStatus: @escaping @MainActor (ContinuousTalkStatus) -> Void) async
     var inputTicket: Int? { get }
     /// Takes effect before it returns, so a later start is never closed by an earlier stop.
@@ -72,11 +72,13 @@ struct LiveRequest {
     let config: ProviderConfig
     let recording: RecordingSwitch
     let talkKey: TalkKeySetting
+    let preparePlansEarly: Bool
     weak var capsule: LiveCapsule?
 
     init(config: ProviderConfig, recording: RecordingSwitch = RecordingSwitch(), talkKey: TalkKeySetting = TalkKeySetting(),
-         capsule: LiveCapsule? = nil) {
+         preparePlansEarly: Bool = false, capsule: LiveCapsule? = nil) {
         (self.config, self.recording, self.talkKey, self.capsule) = (config, recording, talkKey, capsule)
+        self.preparePlansEarly = preparePlansEarly
     }
 }
 
@@ -99,10 +101,20 @@ enum HandsFreeSpeechMode: String, CaseIterable {
     case transcribe = "gpt-transcribe"
     case live = "gpt-live-1.2"
     case liveWithDecisions = "gpt-live-1.2-with-decisions"
+    case minimalDelay = "gpt-live-transcribe-minimal"
 
-    var isContinuous: Bool { self != .transcribe }
+    var transportMode: ContinuousVoiceInput.TransportMode? {
+        switch self {
+        case .transcribe: nil
+        case .live: .live
+        case .liveWithDecisions: .liveWithDecisions
+        case .minimalDelay: .minimalDelay
+        }
+    }
+
+    var isContinuous: Bool { transportMode != nil }
     var warning: String {
-        "GPT-Live can take real actions while you’re still speaking. Incorrect actions can’t be recalled. While Talk is on, audio streams continuously to GPT-Live at OpenAI. The Responses boundary model and optional Decisions can add cost."
+        "GPT-Live can take real actions while you’re still speaking. Incorrect actions can’t be recalled. While Talk is on, audio streams continuously to OpenAI. Frequent Responses boundary checks, fast service and optional Decisions can add cost."
     }
 
     var title: String {
@@ -110,6 +122,7 @@ enum HandsFreeSpeechMode: String, CaseIterable {
         case .transcribe: return "GPT-Transcribe (Standard)"
         case .live: return "GPT-Live 1.2 without Decisions"
         case .liveWithDecisions: return "GPT-Live 1.2 with Decisions"
+        case .minimalDelay: return "GPT-Live Transcribe (Minimal delay)"
         }
     }
 }
@@ -125,6 +138,7 @@ enum ContinuousTalkStatus: Equatable {
     /// Kept between launches.
     var talkKey: TalkKey { get set }
     var savedHandsFreeSpeechMode: String? { get set }
+    var preparePlansEarly: Bool { get set }
     /// Whether sessions are recorded for review. Kept between launches, off until the user turns it on.
     var recordsSessions: Bool { get set }
     /// The provider, model, effort, and local settings last chosen in setup. Kept between launches; keys never go here.
@@ -181,6 +195,11 @@ enum WarmUp {
     var recordsSessions: Bool {
         get { UserDefaults.standard.bool(forKey: "recordSessions") }
         set { UserDefaults.standard.set(newValue, forKey: "recordSessions") }
+    }
+
+    var preparePlansEarly: Bool {
+        get { UserDefaults.standard.bool(forKey: "preparePlansEarly") }
+        set { UserDefaults.standard.set(newValue, forKey: "preparePlansEarly") }
     }
 
     var savedProvider: String? {
@@ -265,6 +284,6 @@ enum WarmUp {
 
     func makeLive(_ request: LiveRequest, callbacks: LiveCallbacks) async throws -> LiveRun {
         try await LiveBrainRun.make(config: request.config, recording: request.recording, talkKey: request.talkKey,
-                                    capsule: request.capsule, callbacks: callbacks)
+                                    preparePlansEarly: request.preparePlansEarly, capsule: request.capsule, callbacks: callbacks)
     }
 }

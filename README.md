@@ -48,7 +48,7 @@ We ran all four open-source agents on `gpt-6.1-terra`. Skydive’s model is not 
 
 - **Streaming.** Open Voice Cursor checks and runs each command as soon as the model finishes writing its line.
 - **Up to six actions per screenshot.** In 2048, one reply can carry a sequence of arrow keys.
-- **One connection per task.** Turns share a WebSocket and send only what changed.
+- **Reused planner connection.** OpenAI task turns share a WebSocket and send only what changed. The optional **Prepare Plans Early** setting can use a separate connection during GPT-Live Talk. [Setup and data disclosure](docs/setup.md#experimental-gpt-live-hands-free)
 
 [Follow a task from screenshot to click](docs/architecture.md#streaming-and-pre-click-verification).
 
