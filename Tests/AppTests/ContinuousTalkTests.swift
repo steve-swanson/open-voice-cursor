@@ -122,6 +122,45 @@ import XCTest
         await trial.close(connection)
     }
 
+    func testLateResultKeepsMinimalDelayTalkAndItsMicrophoneOpenWithPreparationEnabled() async throws {
+        let screen = ResultScreen()
+        let trial = await makeTrial(.minimalDelay, prepare: true, screen: screen)
+        trial.planner.script = [["type Sample", "key return", "done"], ["finish unverified Still pending"],
+                                ["done"], ["key space", "done"], ["done"]]
+        var accepted = 0
+        trial.brain.onIncrementalTiming = { if $0.stage == .accepted { accepted += 1 } }
+        try await trial.startTalk()
+        let voice = try XCTUnwrap(trial.connections.first)
+        let first = "Submit the sample."
+        voice.delta(1, first)
+        await until { trial.preparation.sends == 1 }
+        await until { await voice.boundary.pending == first }
+        await voice.boundary.answer(.append, first)
+        await until { trial.planner.calls == 2 }
+        XCTAssertTrue(trial.planner.lastInput.contains("Only look now"))
+
+        let second = " Select the next sample."
+        voice.delta(2, second)
+        await until { await voice.boundary.pending == second }
+        await voice.boundary.answer(.append, second)
+        await until { accepted == 2 }
+        let firstInput: [InputAction] = [.text("Sample"), .key(try XCTUnwrap(KeyChord("return")))]
+        XCTAssertEqual(trial.sink.actions, firstInput)
+        trial.desktop.replaceFocus()
+        screen.showResult()
+        await until { trial.events.kinds.filter { $0 == .finished }.count == 2 }
+        XCTAssertEqual(trial.sink.actions, firstInput + [.key(try XCTUnwrap(KeyChord("space")))])
+        XCTAssertEqual(trial.events.all.filter { $0.kind == .instruction }.compactMap(\.note), [first, second])
+        XCTAssertTrue(trial.app.talking)
+        XCTAssertTrue(trial.app.continuousTalk)
+        XCTAssertFalse(voice.socket.closed)
+        XCTAssertEqual(trial.connections.count, 1)
+        XCTAssertEqual(voice.audio.starts, 1)
+        XCTAssertEqual(voice.audio.stops, 0)
+        trial.app.stop()
+        await trial.close(voice)
+    }
+
     func testExpiredWordsAndProviderDisconnectEndTalkVisibly() async throws {
         let trial = await makeTrial(.live, pendingTimeout: .milliseconds(200))
         try await trial.startTalk()
@@ -436,8 +475,9 @@ import XCTest
 
     private func makeTrial(_ mode: HandsFreeSpeechMode, pendingTimeout: Duration = .seconds(20),
                            quietPeriod: Duration = .milliseconds(1_250),
-                           allowHold: Bool = false, prepare: Bool = false) async -> Trial {
-        let trial = await Trial(mode, pendingTimeout: pendingTimeout, quietPeriod: quietPeriod, allowHold: allowHold, prepare: prepare)
+                           allowHold: Bool = false, prepare: Bool = false, screen: any LiveFrameSource = StillScreen()) async -> Trial {
+        let trial = await Trial(mode, pendingTimeout: pendingTimeout, quietPeriod: quietPeriod, allowHold: allowHold,
+                                prepare: prepare, screen: screen)
         addTeardownBlock { await trial.run.shutdown() }
         return trial
     }
@@ -456,6 +496,7 @@ import XCTest
         let planner = ScriptedModel()
         let sink = ListSink()
         let events = EventList()
+        let desktop = PlainDesktop()
         let brain: LiveBrain
         let bridge: LiveBridge
         let queue = BridgeQueue()
@@ -467,12 +508,13 @@ import XCTest
         var connections: [Connection] = []
         var run: LiveBrainRun!
 
-        init(_ mode: HandsFreeSpeechMode, pendingTimeout: Duration, quietPeriod: Duration, allowHold: Bool, prepare: Bool) async {
+        init(_ mode: HandsFreeSpeechMode, pendingTimeout: Duration, quietPeriod: Duration,
+             allowHold: Bool, prepare: Bool, screen: any LiveFrameSource) async {
             backend.savedHandsFreeSpeechMode = mode.rawValue
             backend.preparePlansEarly = prepare
             app = await connectedModel(backend)
             let planner = planner, backend = backend, events = events
-            brain = LiveBrain(options: LiveOptions(), key: "fixture", frames: StillScreen(), desktop: PlainDesktop(),
+            brain = LiveBrain(options: LiveOptions(), key: "fixture", frames: screen, desktop: desktop,
                               sink: PreparedSink(sink: sink), log: nil, onEvent: { [weak backend] event in
                 events.add(event)
                 backend?.callbacks.last?.onEvent(event)
@@ -530,6 +572,21 @@ import XCTest
                 try? await Task.sleep(for: .milliseconds(5))
             }
             XCTAssertTrue(connection.socket.closed)
+        }
+    }
+
+    private final class ResultScreen: LiveFrameSource, @unchecked Sendable {
+        private let lock = NSLock()
+        private var frame = ResultScreen.makeFrame(id: 1, fill: 100)
+        var latest: LiveFrame? { lock.withLock { frame } }
+        var checkedAt: Double { nowMs() }
+
+        func showResult() { lock.withLock { frame = Self.makeFrame(id: 2, fill: 180) } }
+
+        private static func makeFrame(id: Int, fill: UInt8) -> LiveFrame {
+            let baseline = StillScreen().latest!
+            return LiveFrame(id: id, jpeg: baseline.jpeg, geometry: baseline.geometry, capturedAt: nowMs(),
+                             signature: [UInt8](repeating: fill, count: Signature.columns * Signature.rows))
         }
     }
 

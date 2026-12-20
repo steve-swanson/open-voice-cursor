@@ -7,14 +7,20 @@ import SkySteerCore
     private final class Requests: @unchecked Sendable {
         private let lock = NSLock()
         private var inputs: [[String]] = []
+        private var images: [[String]] = []
         func add(_ request: URLRequest) -> [String] {
             let body = (try? JSONSerialization.jsonObject(with: request.httpBody ?? Data())) as? [String: Any]
             let messages = body?["input"] as? [[String: Any]] ?? []
             let text = messages.compactMap { $0["content"] as? String }
-            lock.withLock { inputs.append(text) }
+            let urls = messages.flatMap { $0["content"] as? [[String: Any]] ?? [] }.compactMap { $0["image_url"] as? String }
+            lock.withLock {
+                inputs.append(text)
+                images.append(urls)
+            }
             return text
         }
         var all: [[String]] { lock.withLock { inputs } }
+        var imageURLs: [[String]] { lock.withLock { images } }
     }
 
     private final class LaggingFrames: LiveFrameSource, @unchecked Sendable {
@@ -41,6 +47,294 @@ import SkySteerCore
                               log: nil, onEvent: events.add, reader: reader)
         brain.start()
         return (brain, try XCTUnwrap(brain.beginIncremental(from: brain.gate.ticket)))
+    }
+
+    private nonisolated static func resultFrame(_ id: Int, fill: UInt8) -> LiveFrame {
+        let frame = makeFrame(id: id, fill: fill)
+        return LiveFrame(id: id, jpeg: frame.jpeg + Data([fill]), geometry: frame.geometry, capturedAt: nowMs(),
+                         signature: [UInt8](repeating: fill, count: Signature.columns * Signature.rows),
+                         pixels: frame.pixels, width: frame.width, height: frame.height)
+    }
+
+    func testLateResultPreservesQueueWhenFocusIsReplacedInTheSameWindow() async throws {
+        for changeDuringReply in [false, true] {
+            let frames = FakeFrames(Self.resultFrame(1, fill: 100)), sink = RecordingSink(), events = Collector()
+            let desktop = FakeDesktop()
+            let calls = Counter(), initialReplyDelivered = Counter(), requests = Requests()
+            let (initialReply, releaseInitial) = AsyncStream<Void>.makeStream()
+            let (lateReply, releaseLate) = AsyncStream<Void>.makeStream()
+            let (brain, session) = try arm(frames: frames, sink: sink, events: events, desktop: desktop) { request, _, first, line in
+                _ = requests.add(request)
+                first()
+                switch calls.next() {
+                case 1:
+                    line("type Sample")
+                    line("key return")
+                    line("done")
+                case 2:
+                    for await _ in initialReply { break }
+                    line("finish unverified Still pending")
+                    _ = initialReplyDelivered.next()
+                case 3:
+                    for await _ in lateReply { break }
+                    line("done")
+                case 4:
+                    line("click 60 40")
+                    line("done")
+                default:
+                    line("done")
+                }
+            }
+            defer { releaseInitial.finish(); releaseLate.finish(); brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Submit the sample"), session: session))
+            let checking = await waitUntil { calls.count == 2 }
+            XCTAssertTrue(checking)
+            XCTAssertTrue(brain.receiveIncremental(.append("Open the next sample"), session: session))
+            let result: LiveFrame
+            let oldField = desktop.focused.element
+            if changeDuringReply {
+                desktop.focused = known("", role: "AXTextField")
+                result = Self.resultFrame(2, fill: 180)
+                frames.latest = result
+                releaseInitial.yield()
+            } else {
+                releaseInitial.yield()
+                let delivered = await waitUntil { initialReplyDelivered.count == 1 }
+                XCTAssertTrue(delivered)
+                result = Self.resultFrame(2, fill: 180)
+                frames.latest = result
+            }
+            let looking = await waitUntil { calls.count == 3 || !brain.isTaskOpen }
+            XCTAssertTrue(looking)
+            XCTAssertEqual(calls.count, 3)
+            XCTAssertEqual(sink.actions, [.text("Sample"), .key(try XCTUnwrap(KeyChord("return")))])
+            XCTAssertFalse(events.saidDone())
+            XCTAssertTrue(brain.gate.isCurrent(session))
+            guard calls.count == 3 else { continue }
+            XCTAssertEqual(events.events.filter { $0.kind == .request }.map(\.frameID), [1, 1, 2])
+            XCTAssertTrue(requests.all[2].contains { $0.contains("Read-only verification") && $0.contains("Sent to the Mac: #1 type, #2 key") })
+            XCTAssertEqual(requests.imageURLs[2], [result.dataURL])
+            if !changeDuringReply { desktop.focused = known("", role: "AXTextField") }
+            XCTAssertNotEqual(desktop.focused.element, oldField)
+            releaseLate.yield()
+            let drained = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(drained)
+            XCTAssertEqual(sink.actions, [.text("Sample"), .key(try XCTUnwrap(KeyChord("return"))),
+                                          .click(CGPoint(x: 60, y: 40), count: 1)])
+            XCTAssertEqual(events.kinds().filter { $0 == .finished }.count, 2)
+            XCTAssertTrue(brain.gate.isCurrent(session))
+        }
+    }
+
+    func testLateResultDoesNotCheckUnchangedScreenNoiseOrStalledFrames() async throws {
+        let frames = FakeFrames(Self.resultFrame(1, fill: 100)), sink = RecordingSink(), events = Collector(), calls = Counter()
+        let (brain, session) = try arm(frames: frames, sink: sink, events: events) { _, _, _, line in
+            _ = calls.next()
+            line("key return")
+            line("finish unverified Still pending")
+        }
+        defer { brain.shutdown() }
+        XCTAssertTrue(brain.receiveIncremental(.append("Submit the sample"), session: session))
+        let sent = await waitUntil { sink.actions.count == 1 }
+        XCTAssertTrue(sent)
+        XCTAssertTrue(brain.receiveIncremental(.append("Open the next sample"), session: session))
+        frames.latest = Self.resultFrame(2, fill: 105)
+        let idle = await waitUntil(7) { !brain.isTaskOpen }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertEqual(sink.actions, [.key(try XCTUnwrap(KeyChord("return")))])
+        XCTAssertEqual(events.events.last?.kind, .finishedUnverified)
+        XCTAssertFalse(brain.gate.isCurrent(session))
+        XCTAssertTrue(brain.canContinue)
+
+        let stalled = LaggingFrames(), stalledEvents = Collector(), stalledCalls = Counter(), stalledSink = RecordingSink()
+        // A readable baseline lets the late check reach the stalled capture.
+        let (other, otherSession) = try arm(frames: stalled, sink: stalledSink, events: stalledEvents) { _, _, _, line in
+            _ = stalledCalls.next()
+            line("key return")
+            line("finish unverified Still pending")
+        }
+        defer { other.shutdown() }
+        XCTAssertTrue(other.receiveIncremental(.append("Submit the sample"), session: otherSession))
+        let stalledSent = await waitUntil { stalledSink.actions.count == 1 }
+        XCTAssertTrue(stalledSent)
+        stalled.showClickResult()
+        let stalledIdle = await waitUntil(7) { !other.isTaskOpen }
+        XCTAssertTrue(stalledIdle)
+        XCTAssertEqual(stalledCalls.count, 1)
+        XCTAssertEqual(stalledEvents.events.last?.kind, .finishedUnverified)
+    }
+
+    func testLateResultRechecksAfterLoadingOrAnOutdatedDone() async throws {
+        for firstReply in ["finish unverified Loading", "wait 10000", "done"] {
+            let frames = FakeFrames(Self.resultFrame(1, fill: 100)), sink = RecordingSink(), events = Collector(), calls = Counter()
+            let (reply, release) = AsyncStream<Void>.makeStream()
+            let (brain, session) = try arm(frames: frames, sink: sink, events: events) { _, _, _, line in
+                switch calls.next() {
+                case 1:
+                    line("key return")
+                    line("finish unverified Still pending")
+                case 2:
+                    for await _ in reply { break }
+                    line(firstReply)
+                default:
+                    line("done")
+                }
+            }
+            defer { release.finish(); brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Submit the sample"), session: session))
+            let sent = await waitUntil { sink.actions.count == 1 }
+            XCTAssertTrue(sent)
+            frames.latest = Self.resultFrame(2, fill: 160)
+            let checking = await waitUntil { calls.count == 2 }
+            XCTAssertTrue(checking)
+            frames.latest = Self.resultFrame(3, fill: 220)
+            release.yield()
+            let idle = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(idle)
+            XCTAssertEqual(events.events.filter { $0.kind == .request }.map(\.frameID), [1, 2, 3])
+            XCTAssertEqual(events.events.last?.kind, .finished)
+            XCTAssertEqual(sink.actions, [.key(try XCTUnwrap(KeyChord("return")))])
+        }
+    }
+
+    func testLateResultRejectsContradictoryRepliesEvenAfterDone() async throws {
+        for forbidden in ["key return", "type Sample", "open_app Notes", "answer Sample"] {
+            let frames = FakeFrames(Self.resultFrame(1, fill: 100)), sink = RecordingSink(), events = Collector()
+            let desktop = FakeDesktop(), calls = Counter()
+            let (brain, session) = try arm(frames: frames, sink: sink, events: events, desktop: desktop) { _, _, _, line in
+                if calls.next() == 1 {
+                    line("key return")
+                    line("finish unverified Still pending")
+                } else {
+                    line("done")
+                    line(forbidden)
+                }
+            }
+            defer { brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Submit the sample"), session: session))
+            let sent = await waitUntil { sink.actions.count == 1 }
+            XCTAssertTrue(sent)
+            XCTAssertTrue(brain.receiveIncremental(.append("Open the next sample"), session: session))
+            frames.latest = Self.resultFrame(2, fill: 180)
+            let idle = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(idle)
+            XCTAssertEqual(calls.count, 2)
+            XCTAssertEqual(events.events.last?.kind, .finishedUnverified, forbidden)
+            XCTAssertEqual(sink.actions, [.key(try XCTUnwrap(KeyChord("return")))], forbidden)
+            XCTAssertTrue(desktop.opened.isEmpty)
+        }
+    }
+
+    func testLateResultCannotFinishAfterContextChangesOrInstructionIsReplaced() async throws {
+        for change in ["app", "foreign focus", "unreadable focus", "password", "window", "display", "secure", "cancel", "correct", "escape"] {
+            let frames = FakeFrames(Self.resultFrame(1, fill: 100)), sink = RecordingSink(), events = Collector()
+            let desktop = FakeDesktop(), calls = Counter()
+            let (reply, release) = AsyncStream<Void>.makeStream()
+            let (brain, session) = try arm(frames: frames, sink: sink, events: events, desktop: desktop) { _, _, _, line in
+                switch calls.next() {
+                case 1:
+                    line("key return")
+                    line("finish unverified Still pending")
+                case 2:
+                    for await _ in reply { break }
+                    line("done")
+                default:
+                    line("answer Sample")
+                }
+            }
+            defer { release.finish(); brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Submit the sample"), session: session))
+            let sent = await waitUntil { sink.actions.count == 1 }
+            XCTAssertTrue(sent)
+            XCTAssertTrue(brain.receiveIncremental(.append("Open the next sample"), session: session))
+            frames.latest = Self.resultFrame(2, fill: 180)
+            let checking = await waitUntil { calls.count == 2 }
+            XCTAssertTrue(checking, change)
+            switch change {
+            case "app": desktop.front = (99, "com.example.other")
+            case "foreign focus": desktop.focused = known("", role: "AXTextField", pid: 99)
+            case "unreadable focus": desktop.focused = LiveTarget()
+            case "password": desktop.focused = known("", role: "AXTextField", isPassword: true)
+            case "window": desktop.windowList = [WindowStamp(id: 2, pid: 42, bounds: desktop.display(), isOwn: false)]
+            case "display": desktop.displayRect.origin.x += 20
+            case "secure": desktop.secureInput = true
+            case "cancel": XCTAssertTrue(brain.receiveIncremental(.cancel, session: session))
+            case "correct": XCTAssertTrue(brain.receiveIncremental(.correct("Read the sample"), session: session))
+            default:
+                let ticket = try XCTUnwrap(brain.gate.takeOver(escape: true))
+                brain.stopTask(.takeoverEscape, advance: false, ticket: ticket)
+            }
+            release.yield()
+            let idle = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(idle, change)
+            XCTAssertFalse(events.saidDone(), change)
+            XCTAssertEqual(calls.count, change == "correct" ? 3 : 2, change)
+            XCTAssertEqual(sink.actions, [.key(try XCTUnwrap(KeyChord("return")))], change)
+            if change == "correct" { XCTAssertEqual(events.events.last?.kind, .answered) }
+        }
+    }
+
+    func testLateResultStaysBoundToTheWindowWhereInputWasSent() async throws {
+        let frames = FakeFrames(Self.resultFrame(1, fill: 100)), sink = RecordingSink(), events = Collector()
+        let desktop = FakeDesktop(), calls = Counter()
+        let (actionReply, finishAction) = AsyncStream<Void>.makeStream()
+        let (verificationReply, finishVerification) = AsyncStream<Void>.makeStream()
+        let (brain, session) = try arm(frames: frames, sink: sink, events: events, desktop: desktop) { _, _, _, line in
+            if calls.next() == 1 {
+                line("key return")
+                for await _ in actionReply { break }
+                line("done")
+            } else {
+                for await _ in verificationReply { break }
+                line("finish unverified Still pending")
+            }
+        }
+        defer { finishAction.finish(); finishVerification.finish(); brain.shutdown() }
+        XCTAssertTrue(brain.receiveIncremental(.append("Submit the sample"), session: session))
+        let sent = await waitUntil { sink.actions.count == 1 }
+        XCTAssertTrue(sent)
+        desktop.windowList = [WindowStamp(id: 2, pid: 42, bounds: desktop.display(), isOwn: false)]
+        finishAction.yield()
+        let checking = await waitUntil { calls.count == 2 }
+        XCTAssertTrue(checking)
+        frames.latest = Self.resultFrame(2, fill: 180)
+        finishVerification.yield()
+        let idle = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(events.events.last?.kind, .finishedUnverified)
+        XCTAssertEqual(sink.actions, [.key(try XCTUnwrap(KeyChord("return")))])
+    }
+
+    func testLateResultPromptDoesNotCarryOverToContinue() async throws {
+        let frames = FakeFrames(Self.resultFrame(1, fill: 100)), sink = RecordingSink(), events = Collector()
+        let calls = Counter(), requests = Requests()
+        let (brain, session) = try arm(frames: frames, sink: sink, events: events) { request, _, _, line in
+            _ = requests.add(request)
+            switch calls.next() {
+            case 1:
+                line("key return")
+                line("finish unverified Still pending")
+            case 2: line("key return")
+            default: line("done")
+            }
+        }
+        defer { brain.shutdown() }
+        XCTAssertTrue(brain.receiveIncremental(.append("Submit the sample"), session: session))
+        let sent = await waitUntil { sink.actions.count == 1 }
+        XCTAssertTrue(sent)
+        frames.latest = Self.resultFrame(2, fill: 180)
+        let paused = await waitUntil { !brain.isTaskOpen && brain.canContinue }
+        XCTAssertTrue(paused)
+        XCTAssertEqual(calls.count, 2)
+        brain.continueTask()
+        let finished = await waitUntil { events.saidDone() }
+        XCTAssertTrue(finished)
+        let prompt = try XCTUnwrap(requests.all.last)
+        XCTAssertTrue(prompt.contains { $0.contains("Sent to the Mac: #1 key") })
+        XCTAssertFalse(prompt.contains { $0.contains("Read-only verification") })
+        XCTAssertEqual(sink.actions, [.key(try XCTUnwrap(KeyChord("return")))])
     }
 
     func testFiveInstructionsPostInOrderWhileStreamStaysOpen() async throws {

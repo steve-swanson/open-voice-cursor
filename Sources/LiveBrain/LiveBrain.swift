@@ -839,6 +839,101 @@ public struct Sent: Sendable {
         return nil
     }
 
+    private struct VerificationScene {
+        let window: WindowStamp
+        let geometry: LiveGeometry
+
+        func matches(_ current: WindowStamp?) -> Bool {
+            current?.id == window.id && current?.pid == window.pid
+        }
+    }
+
+    private func canWatchLateResult(run ticket: Int) -> Bool {
+        guard !Task.isCancelled, run == ticket, !stopRequested, !mustHold, pending.isEmpty,
+              gate.isCurrent(ticket), !gate.isHolding else { return false }
+        do { try (executor.sink as? any PreparedInputSink)?.checkListening() } catch {
+            stopTask(.listeningLost)
+            return false
+        }
+        return true
+    }
+
+    private func isInVerificationScene(_ scene: VerificationScene) -> Bool {
+        let app = scene.window.pid
+        // Navigation can replace the focused element inside the same window. Until this check has ended,
+        // there is no input whose target could change with it.
+        guard let focus = try? executor.checkRecoveryApp(app, display: scene.geometry.display),
+              focus.element?.pid == app else { return false }
+        let windows = desktop.windows().filter { !$0.isOwn && $0.bounds.intersects(scene.geometry.display) }
+        return scene.matches(WindowList.frontWindow(on: scene.geometry.display, in: windows))
+            && !windows.contains { LiveHardLines.isBlocked(bundleID: desktop.bundleID(pid: $0.pid)) }
+    }
+
+    private func sampleVerificationScene(_ scene: VerificationScene, nextCheck: inout Double) -> Bool {
+        // Check the gate more often than Accessibility and the window list, which can block on a busy app.
+        guard nowMs() >= nextCheck else { return true }
+        guard isInVerificationScene(scene) else { return false }
+        nextCheck = nowMs() + 200
+        return true
+    }
+
+    private func lateResult(after input: Double, seen frame: LiveFrame, in scene: VerificationScene, limit: Int) async throws -> Ending? {
+        let ticket = run
+        let deadline = input + 4_500, replyDeadline = deadline + 2_000
+        var seen = [frame]
+        var candidate: LiveFrame?
+        var changedAt = 0.0, nextSceneCheck = 0.0
+        while nowMs() < deadline, seen.count <= limit, canWatchLateResult(run: ticket),
+              sampleVerificationScene(scene, nextCheck: &nextSceneCheck) {
+            let checked = frames.checkedAt
+            guard nowMs() - checked <= 600, let latest = frames.latest, latest.geometry == scene.geometry,
+                  latest.signature.count == Signature.columns * Signature.rows,
+                  frame.signature.count == latest.signature.count, !latest.jpeg.isEmpty else { return nil }
+            if latest.capturedAt > max(input, seen.last?.capturedAt ?? 0),
+               seen.allSatisfy({ latest.differsMaterially(from: $0) }) {
+                if candidate.map(latest.differsMaterially(from:)) ?? true {
+                    candidate = latest
+                    changedAt = nowMs()
+                } else if checked >= changedAt + 250, nowMs() - checked <= 250, nowMs() < deadline {
+                    guard isInVerificationScene(scene), canWatchLateResult(run: ticket), nowMs() < deadline else { return nil }
+                    let checkedBeforeRequest = frames.checkedAt
+                    guard let current = frames.latest, current.geometry == scene.geometry,
+                          current.signature.count == latest.signature.count, !current.jpeg.isEmpty else { return nil }
+                    guard nowMs() - checkedBeforeRequest <= 250, current.capturedAt >= latest.capturedAt,
+                          !current.differsMaterially(from: latest),
+                          seen.allSatisfy({ current.differsMaterially(from: $0) }) else {
+                        try await Task.sleep(for: .milliseconds(50))
+                        continue
+                    }
+                    seen.append(current)
+                    candidate = nil
+                    let checkLog = taskLog?.scoped(["request": turnCount + 1])
+                    let started = nowMs()
+                    var outcome = "stopped"
+                    defer { checkLog?.write("late_result_checked", ["started_ms": started, "outcome": outcome]) }
+                    let result = try await turn(current, first: false, recoveryApp: nil, allowRecovery: false,
+                                                lateCheck: (scene, replyDeadline))
+                    guard let ending = result.ending, nowMs() < replyDeadline,
+                          isInVerificationScene(scene), canWatchLateResult(run: ticket) else { return nil }
+                    let checkedAfterReply = frames.checkedAt
+                    guard let after = frames.latest, after.geometry == scene.geometry,
+                          after.signature.count == current.signature.count, !after.jpeg.isEmpty else { return nil }
+                    if case .done = ending, nowMs() - checkedAfterReply <= 250,
+                       checkedAfterReply > checkedBeforeRequest, after.capturedAt >= current.capturedAt,
+                       !after.differsMaterially(from: current) {
+                        outcome = "finished"
+                        return ending
+                    }
+                    outcome = "unverified"
+                }
+            } else {
+                candidate = nil
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        return nil
+    }
+
     private func task() async throws {
         emptyReplies = 0
         executor.forgetClick()
@@ -873,6 +968,7 @@ public struct Sent: Sendable {
         }
         var turns = 0, limit = options.maxTurns, recoveries = 0
         var recovery: RecoveryLook?
+        var lastPost: (at: Double, window: WindowStamp?, geometry: LiveGeometry)?
         while limit.map({ turns < $0 }) ?? true {
             turns += 1
             try Task.checkCancellation()
@@ -920,6 +1016,7 @@ public struct Sent: Sendable {
             compact()
             let result = try await turn(frame, first: firstTurn, recoveryApp: recovery?.app, allowRecovery: recoveries < 2)
             if incrementalWasRevoked() { return }
+            if let post = result.post { lastPost = (post.at, post.window, frame.geometry) }
             if let app = result.recoverInApp {
                 recoveries += 1
                 recovery = RecoveryLook(app: app, display: frame.geometry.display, after: nowMs() + max(options.settle, 120))
@@ -937,7 +1034,7 @@ public struct Sent: Sendable {
                 if stopRequested { break }
                 continue
             }
-            if let ending = result.ending, pending.isEmpty, !stopRequested {
+            if var ending = result.ending, pending.isEmpty, !stopRequested {
                 // Someone who asks for a hard task wants it tried another way before it is given up.
                 if case .stuck = ending, options.profile.pushesBackOnStuck, !verifying, !mustHold, pushbacks < Self.maxPushbacks {
                     pushBack()
@@ -965,6 +1062,13 @@ public struct Sent: Sendable {
                             + "If it does not tell, or something is missing, write finish unverified and what you see. "
                             + "wait and inspect are allowed."])
                         continue
+                    }
+                }
+                if case .unverified(_, explicit: true) = ending, active != nil,
+                   let lastPost, let scene = result.scene, scene.matches(lastPost.window), lastPost.geometry == scene.geometry {
+                    if let confirmed = try await lateResult(after: lastPost.at, seen: frame, in: scene,
+                                                            limit: verifying ? 2 - looks : 2) {
+                        ending = confirmed
                     }
                 }
                 if !pending.isEmpty || stopRequested { continue }
@@ -1021,7 +1125,9 @@ public struct Sent: Sendable {
     }
 
     /// How a reply ended the task.
-    private enum Ending { case done(String?), unverified(String), stuck(String), asked(String), answered(String, CGPoint?) }
+    private enum Ending {
+        case done(String?), unverified(String, explicit: Bool = false), stuck(String), asked(String), answered(String, CGPoint?)
+    }
 
     private func conclude(_ ending: Ending) {
         func quoted(_ text: String?) -> String { text.flatMap { $0.isEmpty ? nil : " The model replied: “\($0)”" } ?? "" }
@@ -1037,7 +1143,7 @@ public struct Sent: Sendable {
         case .stuck(let why):
             keep("You could not go on.")
             end(run, LabEvent(.failed, run: run, reason: .stuck, note: why.isEmpty ? nil : why))
-        case .unverified(let why) where posted:
+        case .unverified(let why, _) where posted:
             keep("The screen did not show whether it worked.")
             end(run, LabEvent(.finishedUnverified, run: run, note: "Everything was sent, but the screen does not show whether it worked." + quoted(why)))
         case .done where !acted && refusal != nil:
@@ -1052,7 +1158,7 @@ public struct Sent: Sendable {
             interrupted = nil
             end(run, LabEvent(.finishedWithoutAction, run: run, note: (posted ? "No further action was taken." : "No action was taken.") + quoted(remark)),
                 incrementalSuccess: true)
-        case .unverified(let why):
+        case .unverified(let why, _):
             interrupted = nil
             end(run, LabEvent(.finishedWithoutAction, run: run, note: "No action was taken." + quoted(why)))
         }
@@ -1112,16 +1218,23 @@ public struct Sent: Sendable {
     }
 
     /// `cancelled`: the words say to drop the task.
-    private func turn(_ frame: LiveFrame, first: Bool, recoveryApp: Int32?, allowRecovery: Bool) async throws
-        -> (ending: Ending?, cancelled: Bool, pacing: Pacing, recoverInApp: Int32?) {
+    private func turn(_ frame: LiveFrame, first: Bool, recoveryApp: Int32?, allowRecovery: Bool,
+                      lateCheck: (scene: VerificationScene, deadline: Double)? = nil) async throws
+        -> (ending: Ending?, cancelled: Bool, pacing: Pacing, recoverInApp: Int32?,
+            post: (at: Double, window: WindowStamp?)?, scene: VerificationScene?) {
         var options = self.options
         options.effort = effort
         let profile = options.profile
-        var request = LiveRequest(options: options, history: history, frame: frame, chain: chain)
+        let readOnly = lateCheck != nil
+        let requestHistory = readOnly ? history + [["role": "user", "content": "Read-only verification: check whether this new "
+            + "screen shows the requested result. Reply with one line: done if the result is visible, or finish unverified "
+            + "if it is missing or still loading. A screen change alone is not proof. Do not issue any other commands.\n"
+            + ledger.actionSummary]] : history
+        var request = LiveRequest(options: options, history: requestHistory, frame: frame, chain: readOnly ? nil : chain)
         chain = nil
         let front = desktop.frontApp(), focus = desktop.focusedElement()
         request.focus = Self.requestFocus(app: front?.bundleID, focus: focus)
-        if profile.maxImages > 1, let region = closeUp {
+        if !readOnly, profile.maxImages > 1, let region = closeUp {
             do {
                 request.detail = try frame.detail(x: region.minX, y: region.minY, width: region.width, height: region.height)
                 taskLog?.write("looked_closer")
@@ -1129,7 +1242,7 @@ public struct Sent: Sendable {
         }
         closeUp = nil
         request.notes = ledger.notesBlock
-        request.earlier = profile.maxImages > 1 ? earlierScreens.see(frame, app: front?.bundleID) : []
+        request.earlier = !readOnly && profile.maxImages > 1 ? earlierScreens.see(frame, app: front?.bundleID) : []
         // A scroll that moved nothing is how the model learns that it reached the end.
         if let old = scrolledFrom, !old.signature.isEmpty, !frame.signature.isEmpty, !frame.differsMaterially(from: old) {
             request.focus += " The screen did not change after your last scroll: you may be at the end of it."
@@ -1137,6 +1250,9 @@ public struct Sent: Sendable {
         (scrolledFrom, wroteNote) = (nil, false)
         let utterance = utterance
         let windows = desktop.windows()
+        let scene = WindowList.frontWindow(on: frame.geometry.display, in: windows).flatMap { window in
+            window.pid == front?.pid ? VerificationScene(window: window, geometry: frame.geometry) : nil
+        }
         let (pieces, continuation) = AsyncThrowingStream<Piece, Error>.makeStream()
         turnCount += 1
         let log = taskLog?.scoped(["request": turnCount]), read = reader
@@ -1211,12 +1327,30 @@ public struct Sent: Sendable {
             continuation.finish(throwing: Task.isCancelled ? nil : failure)
         }
         self.readerTask = readerTask
+        let timer = lateCheck.map { check in
+            Task {
+                var nextSceneCheck = nowMs() + 200
+                while nowMs() < check.deadline, canWatchLateResult(run: run),
+                      nowMs() - frames.checkedAt <= 600, frames.latest?.geometry == check.scene.geometry,
+                      sampleVerificationScene(check.scene, nextCheck: &nextSceneCheck) {
+                    do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                }
+                readerTask.cancel()
+                continuation.finish()
+            }
+        }
         recorder?.recordRequest(task: taskCount, request: turn, at: started, image: frame.jpeg, detail: request.detail?.jpeg,
                                 Self.recordedRequest(frame: frame, front: front?.bundleID, focus: focus?.role, detail: request.detail?.region))
         // A button the reply left held is let go here, however the reply ends.
-        defer { readerTask.cancel(); streaming = false; gate.release(run: self.run) }
+        defer {
+            timer?.cancel()
+            readerTask.cancel()
+            streaming = false
+            if !readOnly { gate.release(run: self.run) }
+        }
 
         var said: [String] = [], results: [String] = [], ending: Ending?, isCancelled = false, commands = 0, pacing = Pacing()
+        var post: (at: Double, window: WindowStamp?)?
         var lineCount = 0, skipped = 0, refused = false, wokeUp = false, heldUp = false, noted = false, invalid: String?
         var switched = false, worked = false
         /// The last line was a wait that ended early while an app was opening. Only a key goes on after it.
@@ -1246,6 +1380,17 @@ public struct Sent: Sendable {
             }
             said.append(line)
             lineCount += 1
+            if readOnly {
+                // Accept just one complete line. Another command on either side of "done" voids the check.
+                guard lineCount == 1, let step = try? Step(line: line) else { ending = nil; break }
+                switch step.command {
+                case .done: ending = .done(nil)
+                case .finish(.unverified, _), .wait: ending = .unverified("")
+                default: ending = nil
+                }
+                if ending == nil { break }
+                continue
+            }
             // A note may quote the screen, so a page could otherwise have its own lines run.
             if noted, Step.readsAsText(line) {
                 let known = Step.knownName(in: line), reason = CommandError.notACommand
@@ -1337,7 +1482,7 @@ public struct Sent: Sendable {
                     ending = .asked(short(question, 300))
                     recorder?.record("command", task: taskCount, ["request": turn, "name": step.name, "args": step.command.recorded, "result": "asked"])
                 case .finish(.unverified, let why):
-                    ending = .unverified(short(why))
+                    ending = .unverified(short(why), explicit: true)
                     recorder?.record("command", task: taskCount, ["request": turn, "name": step.name, "args": step.command.recorded, "result": "unverified"])
                 case .finish(.stuck, let why):
                     ending = .stuck(short(why))
@@ -1399,7 +1544,12 @@ public struct Sent: Sendable {
                 interrupted?.ledger = ledger
                 if state == .sent || state == .partial { unseen.append((action, state == .sent ? executor.evidence : .none)) }
             }
-            if executor.posted != nil { lastInputAt = nowMs() }
+            if executor.posted != nil {
+                lastInputAt = nowMs()
+                if incremental != nil, let at = executor.lastPostAt {
+                    post = (at, executor.inputWindow)
+                }
+            }
             log?.command(step, outcome, on: frame, current: latest, position: commands, readyAt: arrived, action: action, state: state,
                          utterance: utterance, guardMs: lastGuardMs, posted: executor.posted, wokeEarly: executor.wokeEarly,
                          unreadable: executor.unreadable)
@@ -1478,6 +1628,11 @@ public struct Sent: Sendable {
                          Self.recordedReply(request: turn, received: received?.snapshot(), fallback: said,
                                             processed: lineCount, cancelled: replyCancelled,
                                             failure: lost.map { Self.failure($0)?.code ?? "other" }))
+        if box.fellBack { socketFailed = true }
+        if readOnly {
+            try Task.checkCancellation()
+            return (isVoid || lost != nil ? nil : ending, false, pacing, nil, nil, scene)
+        }
         if lost != nil {
             // What already ran must reach the next request, or the model would do it again.
             if commands > 0 { results.append("The connection was lost, so the rest of your reply did not arrive or run.") }
@@ -1494,7 +1649,6 @@ public struct Sent: Sendable {
             emptyReplies = 0
         }
         if !said.isEmpty { history.append(["role": "assistant", "content": said.joined(separator: "\n")]) }
-        if box.fellBack { socketFailed = true }
         // The next request may carry only what is new if the model's own memory of this turn is what happened: a whole reply,
         // with every line of it run or said to be not done.
         if commands > 0, commands == lineCount, lost == nil, !heldUp, !isVoid, var next = box.chain,
@@ -1518,7 +1672,7 @@ public struct Sent: Sendable {
         if incremental != nil, invalid != nil, !isVoid { throw Rejection.invalid }
         // Speech has voided this request, so its end is no failure of the task.
         if let lost, recoverInApp == nil, ending == nil, !isCancelled, !speaking, self.run == run { throw lost }
-        return (ending, isCancelled, pacing, recoverInApp)
+        return (ending, isCancelled, pacing, recoverInApp, post, scene)
     }
 
     private static func number(_ value: Double) -> String {

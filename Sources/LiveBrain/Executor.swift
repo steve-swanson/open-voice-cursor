@@ -324,6 +324,8 @@ struct StepContext {
     var onFirstPost: ((Double) -> Void)?
     /// Real input the latest command sent, also when it was refused halfway.
     private(set) var posted: (first: Double, count: Int)?
+    private(set) var lastPostAt: Double?
+    private(set) var inputWindow: WindowStamp?
     /// The newest picture from before the latest command, when that is a left click.
     private(set) var beforeClick: LiveFrame?
     /// Accessibility could not say what is at the target of the latest command, or what has the keyboard. It runs all the same.
@@ -358,6 +360,7 @@ struct StepContext {
 
     func perform(_ step: Step, _ context: StepContext) async -> Outcome {
         (posted, beforeClick, evidence, unreadable) = (nil, nil, .none, false)
+        (lastPostAt, inputWindow) = (nil, nil)
         do { return try await run(step, context) } catch let refusal as Refusal {
             return .refused(code: refusal.code, message: refusal.message, reason: refusal.reason, changed: refusal.changed)
         } catch let rejection as Rejection {
@@ -435,6 +438,11 @@ struct StepContext {
            let field = desktop.text(of: element) {
             typed = .typed(text, in: element, before: Self.occurrences(of: text, in: field))
         }
+        if let app = inspected.app, app == front {
+            let window = step.command.usesKeyboard ? WindowList.frontWindow(on: frame.geometry.display, in: windows)
+                : inspected.fronts.first?.top
+            if window?.pid == app { inputWindow = window }
+        }
         try await inject(step.command, points, target: target, seen: expected(context).frame, run: context.run)
         if case .wait = step.command {} else { earlyWakes = 0 }
         if let typed { evidence = typed }
@@ -464,7 +472,8 @@ struct StepContext {
     /// The last click that ran, so typing that follows can be checked against the field it focused.
     private var lastClick: Click?
 
-    func checkRecoveryApp(_ pid: Int32, display: CGRect) throws {
+    @discardableResult
+    func checkRecoveryApp(_ pid: Int32, display: CGRect) throws -> LiveTarget {
         guard desktop.display() == display else { throw Rejection.displayChanged }
         guard let front = desktop.frontApp(), front.pid == pid else { throw Rejection.focusChanged }
         if LiveHardLines.isBlocked(bundleID: front.bundleID) { throw Rejection.blockedApp }
@@ -472,6 +481,7 @@ struct StepContext {
         let focus = desktop.focus()
         if desktop.secureInput || focus.isPassword == true { throw Rejection.secureField }
         if let owner = focus.pid, owner != pid { throw Rejection.focusChanged }
+        return focus
     }
 
     /// A refusal is recoverable only before this command posts anything and within the app it saw.
@@ -864,10 +874,11 @@ struct StepContext {
     }
 
     private func notePost() {
+        let at = nowMs()
+        lastPostAt = at
         if let posted {
             self.posted = (posted.first, posted.count + 1)
         } else {
-            let at = nowMs()
             posted = (at, 1)
             onFirstPost?(at)
         }

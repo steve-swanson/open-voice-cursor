@@ -339,7 +339,8 @@ final class StillScreen: LiveFrameSource, @unchecked Sendable {
 }
 
 @MainActor final class PlainDesktop: LiveDesktop {
-    private let field = ElementRef(pid: 42, role: "AXTextField", object: NSObject())
+    private var field = ElementRef(pid: 42, role: "AXTextField", object: NSObject())
+    func replaceFocus() { field = ElementRef(pid: 42, role: "AXTextField", object: NSObject()) }
     func target(at point: CGPoint) -> LiveTarget { LiveTarget(isPassword: false, pid: 42, element: field) }
     func focus() -> LiveTarget { LiveTarget(isPassword: false, pid: 42, element: field) }
     func focusedElement() -> ElementRef? { field }
