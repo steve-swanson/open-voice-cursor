@@ -68,6 +68,7 @@ struct HUDPresentation: Equatable {
         voiceAvailable: Bool = true,
         voiceActivity: AppModel.VoiceActivity = .idle,
         continuousTalk: Bool = false,
+        speechBoundaryStatus: AppModel.SpeechBoundaryStatus? = nil,
         isRecording: Bool,
         notice: String?,
         talkHint: String?,
@@ -121,6 +122,13 @@ struct HUDPresentation: Equatable {
             bubble = nil
         } else if continuousTalk && talkPending {
             bubble = .status(label: "Connecting GPT-Live", detail: "Waiting for microphone access and the connection…", tone: .accent, action: nil)
+        } else if continuousTalk && talking, let speechBoundaryStatus {
+            switch speechBoundaryStatus {
+            case .waiting:
+                bubble = .status(label: "Waiting for a speech break", detail: "You may need to repeat your instruction.", tone: .accent, action: nil)
+            case .resumed(let message):
+                bubble = .status(label: "Listening", detail: message, tone: .accent, action: nil)
+            }
         } else {
             bubble = resolveBubble(
                 hud: hud,

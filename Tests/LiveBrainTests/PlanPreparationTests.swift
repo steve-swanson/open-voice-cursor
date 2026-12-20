@@ -23,6 +23,29 @@ import XCTest
         XCTAssertTrue(trial.events.kinds().contains(.request))
     }
 
+    func testPreparedClickDoesNotRepeatWhenItsFieldAcquiresFocusLate() async throws {
+        let calls = Counter()
+        let trial = try Trial(reply: .complete("click 20 40\\ntype obsolete\\nclick 40 40"), useHTTP: true, reader: { _, _, _, line in
+            if calls.next() == 1 { line("type sample") }
+            line("done")
+        })
+        defer { trial.brain.shutdown() }
+        let field = known("Sample field", role: "AXTextField")
+        trial.desktop.targets = [field]
+        try await trial.prepare(instruction)
+        XCTAssertTrue(trial.accept(instruction))
+        let retry = await waitUntil { trial.events.events.contains { $0.note == "Looking at the changed screen" } }
+        XCTAssertTrue(retry)
+        XCTAssertEqual(trial.sink.actions, [.click(CGPoint(x: 20, y: 40), count: 1)])
+        trial.desktop.focused = field
+        let idle = await waitUntil { !trial.brain.isTaskOpen }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(trial.sink.actions, [.click(CGPoint(x: 20, y: 40), count: 1), .text("sample")])
+        XCTAssertEqual(trial.marks.filter { $0 == .reused }.count, 1)
+        XCTAssertFalse(trial.events.kinds().contains(.stopped))
+        XCTAssertFalse(trial.events.kinds().contains(.rejected))
+    }
+
     func testChangedTextFocusScreenOrExpiredReplyFallsBackWithoutWaiting() async throws {
         for change in ["text", "offset", "focus", "screen", "expiry", "correction"] {
             let trial = try Trial()

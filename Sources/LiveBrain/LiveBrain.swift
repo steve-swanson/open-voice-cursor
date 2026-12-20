@@ -200,6 +200,14 @@ public struct Sent: Sendable {
         return session
     }
 
+    package func canRecoverIdleSpeech(session: IncrementalSession) -> Bool {
+        guard incremental?.session == session, gate.isCurrent(session), !taskOpen, !gate.isWorking,
+              !gate.isSpeaking, pending.isEmpty, incremental?.queued.isEmpty == true, incremental?.correction == nil,
+              interrupted == nil else { return false }
+        do { try (executor.sink as? any PreparedInputSink)?.checkListening() } catch { return false }
+        return true
+    }
+
     /// Deliver ordered semantic events on MainActor. False means the event was rejected. Never retry with a fresh
     /// token. A bridge can revoke synchronously through LiveGate, then deliver stopTask with the returned ticket.
     /// Ordinary speech holds replace this stream, even for noise. Opt-in audio must deliver only semantic events here.
@@ -813,6 +821,24 @@ public struct Sent: Sendable {
         return !gate.isCurrent(active.run)
     }
 
+    private struct RecoveryLook {
+        let app: Int32
+        let display: CGRect
+        let after: Double
+    }
+
+    private func recoveryFrame(_ look: RecoveryLook) async throws -> LiveFrame? {
+        let deadline = look.after + 600
+        while !stopRequested, !incrementalWasRevoked() {
+            try Task.checkCancellation()
+            let checked = frames.checkedAt
+            if let frame = frames.latest, max(frame.capturedAt, checked) >= look.after { return frame }
+            guard nowMs() < deadline else { return nil }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        return nil
+    }
+
     private func task() async throws {
         emptyReplies = 0
         executor.forgetClick()
@@ -845,7 +871,8 @@ public struct Sent: Sendable {
             if stopRequested || incrementalWasRevoked() { return }
             lookAt = max(nowMs(), lastInputAt.map { $0 + options.settle } ?? 0)
         }
-        var turns = 0, limit = options.maxTurns
+        var turns = 0, limit = options.maxTurns, recoveries = 0
+        var recovery: RecoveryLook?
         while limit.map({ turns < $0 }) ?? true {
             turns += 1
             try Task.checkCancellation()
@@ -857,11 +884,24 @@ public struct Sent: Sendable {
                 while mustHold { try await Task.sleep(nanoseconds: 10_000_000) }
                 if stopRequested { break }
                 // After a switch to another app the picture counts once its window has stopped moving.
-                frame = if switchingApps { await frames.still() }
+                frame = if let recovery { try await recoveryFrame(recovery) }
+                    else if switchingApps { await frames.still() }
                     else if let lookAt { await frames.settled(at: lookAt, after: click, requireFresh: active != nil) } else { frames.latest }
             } while mustHold
             if stopRequested { break }
             if incrementalWasRevoked() { return }
+            if let recovery {
+                do {
+                    guard let frame else { throw Rejection.streamStalled }
+                    guard frame.geometry.display == recovery.display else { throw Rejection.displayChanged }
+                    try executor.checkRecoveryApp(recovery.app, display: recovery.display)
+                } catch let reason as Rejection {
+                    if let ticket = gate.advance(from: run, stop: true) {
+                        stopTask(reason, advance: false, ticket: ticket)
+                    }
+                    return
+                }
+            }
             guard let frame else { throw Rejection.streamStalled }
             if active != nil, switchingApps, let lookAt, frame.capturedAt < lookAt, frames.checkedAt < lookAt {
                 throw Rejection.streamStalled
@@ -878,8 +918,14 @@ public struct Sent: Sendable {
             takeWords(first: firstTurn)
             first = false
             compact()
-            let result = try await turn(frame, first: firstTurn)
+            let result = try await turn(frame, first: firstTurn, recoveryApp: recovery?.app, allowRecovery: recoveries < 2)
             if incrementalWasRevoked() { return }
+            if let app = result.recoverInApp {
+                recoveries += 1
+                recovery = RecoveryLook(app: app, display: frame.geometry.display, after: nowMs() + max(options.settle, 120))
+            } else if result.pacing.input != nil {
+                recovery = nil
+            }
             // Reading something long takes a turn per screen; a turn that learned nothing new still counts.
             if wroteNote, let most = options.maxTurns, let now = limit { limit = min(max(most, options.maxTurnsWithNotes), now + 1) }
             click = result.pacing.click
@@ -1066,7 +1112,8 @@ public struct Sent: Sendable {
     }
 
     /// `cancelled`: the words say to drop the task.
-    private func turn(_ frame: LiveFrame, first: Bool) async throws -> (ending: Ending?, cancelled: Bool, pacing: Pacing) {
+    private func turn(_ frame: LiveFrame, first: Bool, recoveryApp: Int32?, allowRecovery: Bool) async throws
+        -> (ending: Ending?, cancelled: Bool, pacing: Pacing, recoverInApp: Int32?) {
         var options = self.options
         options.effort = effort
         let profile = options.profile
@@ -1174,7 +1221,8 @@ public struct Sent: Sendable {
         var switched = false, worked = false
         /// The last line was a wait that ended early while an app was opening. Only a key goes on after it.
         var cutShort = false
-        var lost: Error?
+        var lost: Error?, recoverInApp: Int32?
+        var requiredApp = recoveryApp
         do { for try await piece in pieces {
             // The user changed the plan, started speaking or stopped, so the rest of it must not run, whether or not it
             // has already arrived.
@@ -1333,7 +1381,8 @@ public struct Sent: Sendable {
             let latest = frames.latest
             let action = step.name == "wait" ? nil : ledger.queue(step.name)
             lastGuardMs = nil
-            let context = StepContext(run: run, turn: turn, frame: frame, windows: windows, front: front?.pid, focus: focus)
+            let context = StepContext(run: run, turn: turn, frame: frame, windows: windows, front: front?.pid, focus: focus,
+                                      recoveryApp: requiredApp)
             let task = Task { [executor] in await executor.perform(step, context) }
             running = task
             let outcome = await task.value
@@ -1357,13 +1406,21 @@ public struct Sent: Sendable {
             if executor.posted != nil { posted = true }
             switch outcome {
             case .executed:
+                if executor.posted != nil { requiredApp = nil }
                 if step.name != "wait" { acted = true }
                 emit(LabEvent(.posted, run: run, turn: turn, frameID: frame.id, verb: step.verb,
                               ms: nowMs() - started, changed: outcome.changed))
             case .refused(let code, let message, let reason, let changed):
                 // An interruption by the user is not a failure of the action, and leaves no reply to go on from.
                 if Self.interruptions.contains(code) { heldUp = true } else { (refused, refusal) = (true, reason) }
-                if gate.isCurrent(run) {
+                if incremental != nil, allowRecovery, !stopRequested, gate.isCurrent(run), state == .refused {
+                    recoverInApp = executor.recoveryApp(for: step, context, code: code)
+                }
+                if recoverInApp != nil {
+                    planPreparation?.invalidate()
+                    readerTask.cancel()
+                    emit(LabEvent(.preparing, run: run, note: "Looking at the changed screen"))
+                } else if gate.isCurrent(run) {
                     emit(LabEvent(.rejected, run: run, turn: turn, frameID: frames.latest?.id, verb: step.verb, reason: reason,
                                   changed: changed, note: message))
                 }
@@ -1397,9 +1454,7 @@ public struct Sent: Sendable {
             cutShort = wokeEarly && executor.isOpeningApp(in: turn)
             if !outcome.ran || wokeEarly && !cutShort {
                 wokeUp = wokeEarly
-                // An incremental stream has later instructions ready to act. Stop it on a refused input so
-                // neither a retry nor a queued instruction can run after a partial post or a safety refusal.
-                if incremental != nil, case .refused(_, _, let reason, _) = outcome,
+                if incremental != nil, recoverInApp == nil, case .refused(_, _, let reason, _) = outcome,
                    !stopRequested, gate.isCurrent(run) {
                     stopTask(reason)
                 }
@@ -1455,11 +1510,15 @@ public struct Sent: Sendable {
                 + "work on the current screen, or note what you need from it first.")
         }
         if !results.isEmpty { history.append(["role": "user", "content": "Results:\n" + results.joined(separator: "\n")]) }
+        if recoverInApp != nil {
+            history.append(["role": "user", "content": "The lines after the refusal did not run. Use the new image to plan "
+                + "the remaining work for the same instruction. Do not repeat any input already sent.\n" + ledger.actionSummary])
+        }
         try Task.checkCancellation()
         if incremental != nil, invalid != nil, !isVoid { throw Rejection.invalid }
         // Speech has voided this request, so its end is no failure of the task.
-        if let lost, ending == nil, !isCancelled, !speaking, self.run == run { throw lost }
-        return (ending, isCancelled, pacing)
+        if let lost, recoverInApp == nil, ending == nil, !isCancelled, !speaking, self.run == run { throw lost }
+        return (ending, isCancelled, pacing, recoverInApp)
     }
 
     private static func number(_ value: Double) -> String {

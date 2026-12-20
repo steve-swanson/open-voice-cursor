@@ -396,6 +396,9 @@ final class GatedContinuousAudio: AudioSource {
                 }) { [weak self] event in
                     self?.receiveContinuous(event, request: request)
                 }
+                input.canRecoverIdleExpiry = { [weak brain] in
+                    mayUseMicrophone() && brain?.canRecoverIdleSpeech(session: session) == true
+                }
                 continuousTalk?.input = input
                 input.start()
             } catch {
@@ -440,6 +443,10 @@ final class GatedContinuousAudio: AudioSource {
             return talk.onStatus(.ready)
         case .level(let level): return onContinuousLevel(level)
         case .metric: return
+        case .idleSpeechExpired: return talk.onStatus(.notice("Did not catch that. Still listening."))
+        case .awaitingSpeechBoundary: return talk.onStatus(.awaitingSpeechBoundary)
+        case .speechBoundaryReconciled(let repeatSpeech):
+            return talk.onStatus(.notice(repeatSpeech ? "Still listening. Please repeat the instruction." : "Still listening."))
         case .append(let words):
             (instruction, offsets) = (.append(words.text), words.startOffset..<words.endOffset)
         case .correction(let words):
@@ -457,6 +464,7 @@ final class GatedContinuousAudio: AudioSource {
     private static func continuousFailure(_ failure: ContinuousVoiceInput.Failure) -> String {
         switch failure {
         case .pendingSpeechExpired: return "GPT-Live stopped. The oldest pending words were unclassified for 20 seconds."
+        case .speechBoundaryTimeout: return "GPT-Live stopped because it could not verify a speech break. Choose Talk to try again."
         case .transcriptLimit: return "GPT-Live stopped because the transcript reached its limit."
         case .classifierUnavailable: return "GPT-Live could not check instruction boundaries. Choose Talk to try again."
         case .microphone, .audioEnded: return "The microphone stopped. GPT-Live ended."

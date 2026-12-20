@@ -325,6 +325,239 @@ import SkySteerCore
         XCTAssertEqual(events.events.filter { $0.kind == .request }.map(\.frameID), [1, 2, 2, 2])
     }
 
+    func testStaleClickReplansTheSameInstructionBeforeDrainingTheQueue() async throws {
+        let frames = LaggingFrames(), sink = RecordingSink(), events = Collector(), calls = Counter(), requests = Requests()
+        let (brain, session) = try arm(frames: frames, sink: sink, events: events) { request, _, _, line in
+            _ = requests.add(request)
+            switch calls.next() {
+            case 1: line("key cmd+f")
+            case 3: line("key pagedown")
+                line("wait 300")
+            case 4: frames.showClickResult()
+                line("click 20 40")
+                line("click 40 40")
+                line("done")
+                return
+            case 5: line("click 70 40")
+            case 7: line("click 90 40")
+            default: line("done")
+            }
+        }
+        defer { brain.shutdown() }
+        XCTAssertTrue(brain.receiveIncremental(.append("Find the sample"), session: session))
+        let found = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(found)
+        XCTAssertTrue(brain.receiveIncremental(.append("Move the view and select the sample"), session: session))
+        XCTAssertTrue(brain.receiveIncremental(.append("Select the next sample"), session: session))
+        let refused = await waitUntil { events.events.contains { $0.kind == .command && $0.verb == "click" } }
+        XCTAssertTrue(refused)
+        try await Task.sleep(for: .milliseconds(180))
+        XCTAssertEqual(calls.count, 4, "A stale capture must not be sent back to the planner")
+        frames.resumeClock()
+        let idle = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(sink.actions, [.key(try XCTUnwrap(KeyChord("cmd+f"))), .key(try XCTUnwrap(KeyChord("pagedown"))),
+                                      .click(CGPoint(x: 70, y: 40), count: 1), .click(CGPoint(x: 90, y: 40), count: 1)])
+        XCTAssertTrue(brain.gate.isCurrent(session))
+        XCTAssertFalse(events.kinds().contains(.stopped))
+        let recovered = requests.all.dropFirst(4).first ?? []
+        XCTAssertTrue(recovered.contains("Instruction: Move the view and select the sample"))
+        XCTAssertTrue(recovered.contains { $0.contains("key: sent") })
+        XCTAssertTrue(recovered.contains { $0.contains("click: not done") })
+    }
+
+    func testSameAppWindowChangeAfterTwoKeysKeepsTheQueue() async throws {
+        let desktop = FakeDesktop(), sink = RecordingSink(), events = Collector(), calls = Counter()
+        desktop.onFocus = {
+            if sink.actions.count == 2, desktop.windowList.count == 1 {
+                desktop.windowList.insert(WindowStamp(id: 2, pid: 42, bounds: desktop.displayRect, isOwn: false), at: 0)
+            }
+        }
+        defer { desktop.onFocus = nil }
+        let (brain, session) = try arm(frames: FakeFrames(makeFrame(id: 1)), sink: sink, events: events, desktop: desktop) { _, _, _, line in
+            switch calls.next() {
+            case 1:
+                line("key cmd+f")
+                line("key tab")
+                line("type obsolete")
+                line("click 40 40")
+            case 2: line("type sample")
+            case 4: line("click 60 40")
+            default: line("done")
+            }
+        }
+        defer { brain.shutdown() }
+        XCTAssertTrue(brain.receiveIncremental(.append("Fill the sample field"), session: session))
+        XCTAssertTrue(brain.receiveIncremental(.append("Select the next sample"), session: session))
+        let idle = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(sink.actions, [.key(try XCTUnwrap(KeyChord("cmd+f"))), .key(try XCTUnwrap(KeyChord("tab"))),
+                                      .text("sample"), .click(CGPoint(x: 60, y: 40), count: 1)])
+        XCTAssertTrue(brain.gate.isCurrent(session))
+        XCTAssertFalse(events.kinds().contains(.stopped))
+    }
+
+    func testRecoveryRequiresAnExplicitFieldWhenAButtonLeavesFocusUnclear() async throws {
+        let desktop = FakeDesktop(), sink = RecordingSink(), events = Collector(), calls = Counter()
+        let field = known("Sample field", role: "AXTextField")
+        desktop.targets = [known("Open panel"), field]
+        desktop.onFocus = {
+            if sink.actions.count == 2 { desktop.focused = field }
+        }
+        defer { desktop.onFocus = nil }
+        let (brain, session) = try arm(frames: FakeFrames(makeFrame(id: 1)), sink: sink, events: events, desktop: desktop) { _, _, _, line in
+            switch calls.next() {
+            case 1:
+                line("click 20 40")
+                line("type obsolete")
+            case 2: line("type wrong")
+            case 3:
+                line("click 70 40")
+                line("type sample")
+            default: line("done")
+            }
+        }
+        defer { brain.shutdown() }
+        XCTAssertTrue(brain.receiveIncremental(.append("Open the panel and fill the sample field"), session: session))
+        let retry = await waitUntil { events.events.contains { $0.note == "Looking at the changed screen" } }
+        XCTAssertTrue(retry)
+        desktop.focused = known("Unrelated field", role: "AXTextField")
+        let idle = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(sink.actions, [.click(CGPoint(x: 20, y: 40), count: 1),
+                                      .click(CGPoint(x: 70, y: 40), count: 1), .text("sample")])
+        XCTAssertTrue(brain.gate.isCurrent(session))
+    }
+
+    func testRepeatedStalenessOrEscapeDuringRecoveryDoesNotPost() async throws {
+        for escape in [false, true] {
+            let frames = FakeFrames(makeFrame(id: 1)), sink = RecordingSink(), events = Collector(), calls = Counter()
+            let (brain, session) = try arm(frames: frames, sink: sink, events: events) { _, _, _, line in
+                let call = calls.next()
+                frames.latest = makeFrame(id: call + 1, fill: call.isMultiple(of: 2) ? 100 : 200)
+                line("click 20 40")
+                line("click 40 40")
+            }
+            defer { brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Select the sample"), session: session))
+            XCTAssertTrue(brain.receiveIncremental(.append("Select the next sample"), session: session))
+            if escape {
+                let retry = await waitUntil { events.events.contains { $0.note == "Looking at the changed screen" } }
+                XCTAssertTrue(retry)
+                let ticket = try XCTUnwrap(brain.gate.takeOver(escape: true))
+                brain.stopTask(.takeoverEscape, advance: false, ticket: ticket)
+            }
+            let idle = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(idle)
+            XCTAssertTrue(sink.actions.isEmpty)
+            XCTAssertEqual(calls.count, escape ? 1 : 3)
+            XCTAssertEqual(events.events.last?.reason, escape ? .takeoverEscape : .staleTarget)
+            XCTAssertFalse(brain.gate.isCurrent(session))
+        }
+    }
+
+    func testRecoveryScreenStallStopsWithoutOfferingContinue() async throws {
+        let frames = LaggingFrames(), sink = RecordingSink(), events = Collector(), calls = Counter()
+        let (brain, session) = try arm(frames: frames, sink: sink, events: events) { _, _, _, line in
+            _ = calls.next()
+            frames.showClickResult()
+            line("click 20 40")
+            line("click 40 40")
+        }
+        defer { brain.shutdown() }
+        XCTAssertTrue(brain.receiveIncremental(.append("Select the sample"), session: session))
+        XCTAssertTrue(brain.receiveIncremental(.append("Select the next sample"), session: session))
+        let idle = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(idle)
+        XCTAssertEqual(events.events.last?.kind, .stopped)
+        XCTAssertEqual(events.events.last?.reason, .streamStalled)
+        XCTAssertFalse(brain.canContinue)
+        XCTAssertFalse(brain.gate.isCurrent(session))
+        XCTAssertEqual(calls.count, 1)
+        XCTAssertTrue(sink.actions.isEmpty)
+    }
+
+    func testUnsafeRecoveryContextAndStopDropTheQueueWithoutContinue() async throws {
+        for reason: Rejection in [.secureField, .blockedApp, .displayChanged, .unknownTarget, .focusChanged, .cancelled] {
+            let frames = LaggingFrames(), desktop = FakeDesktop(), sink = RecordingSink(), events = Collector(), calls = Counter()
+            let (brain, session) = try arm(frames: frames, sink: sink, events: events, desktop: desktop) { _, _, _, line in
+                if calls.next() == 1 { frames.showClickResult() }
+                line("click 20 40")
+                line("click 40 40")
+            }
+            defer { brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Select the sample"), session: session))
+            XCTAssertTrue(brain.receiveIncremental(.append("Select the next sample"), session: session))
+            let waiting = await waitUntil { events.events.contains { $0.note == "Looking at the changed screen" } }
+            XCTAssertTrue(waiting)
+            switch reason {
+            case .secureField: desktop.focused = known("Password", role: "AXTextField", isPassword: true)
+            case .blockedApp: desktop.front = (42, "com.apple.keychainaccess")
+            case .displayChanged: desktop.displayRect.size.width += 100
+            case .unknownTarget: desktop.targets = [LiveTarget()]
+            case .focusChanged: desktop.front = (43, "com.example.other")
+            case .cancelled: brain.stopTask()
+            default: XCTFail("Unexpected fixture")
+            }
+            frames.resumeClock()
+            let idle = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(idle)
+            XCTAssertEqual(events.events.filter { $0.kind == .stopped }.map(\.reason), [reason])
+            XCTAssertFalse(events.kinds().contains(.failed))
+            XCTAssertFalse(brain.canContinue)
+            XCTAssertFalse(brain.gate.isCurrent(session))
+            XCTAssertEqual(calls.count, reason == .unknownTarget ? 2 : 1)
+            XCTAssertTrue(sink.actions.isEmpty)
+        }
+    }
+
+    func testRefusalWithHeldDragReleasesOnceAndDropsTheTailAndQueue() async throws {
+        let sink = RecordingSink(), events = Collector(), calls = Counter()
+        let (brain, session) = try arm(frames: FakeFrames(makeFrame(id: 1)), sink: sink, events: events) { _, _, _, line in
+            _ = calls.next()
+            line("hold 20 40")
+            line("click 40 40")
+            line("release 80 40")
+        }
+        defer { brain.shutdown() }
+        XCTAssertTrue(brain.receiveIncremental(.append("Move the sample"), session: session))
+        XCTAssertTrue(brain.receiveIncremental(.append("Select the next sample"), session: session))
+        let idle = await waitUntil { !brain.isTaskOpen }
+        XCTAssertTrue(idle)
+        let held = CGPoint(x: 20, y: 40)
+        XCTAssertEqual(sink.actions, [.dragDown(held), .dragUp(held)])
+        XCTAssertEqual(events.events.filter { $0.kind == .stopped }.map(\.reason), [.invalid])
+        XCTAssertFalse(brain.gate.isHolding)
+        XCTAssertFalse(brain.canContinue)
+        XCTAssertEqual(calls.count, 1)
+    }
+
+    func testPartialTypingAndAppChangeNeverReplan() async throws {
+        for partial in [false, true] {
+            let desktop = FakeDesktop(), sink = RecordingSink(), events = Collector(), calls = Counter()
+            desktop.onFocus = {
+                if partial, sink.actions.count == 1 { desktop.focused = known("Other field", role: "AXTextField") }
+                if !partial, sink.actions.count == 1 { desktop.front = (43, "com.example.other") }
+            }
+            defer { desktop.onFocus = nil }
+            let (brain, session) = try arm(frames: FakeFrames(makeFrame(id: 1)), sink: sink, events: events, desktop: desktop) { _, _, _, line in
+                _ = calls.next()
+                if !partial { line("key tab") }
+                line("type 1234567890")
+            }
+            defer { brain.shutdown() }
+            XCTAssertTrue(brain.receiveIncremental(.append("Fill the sample field"), session: session))
+            XCTAssertTrue(brain.receiveIncremental(.append("Select the next sample"), session: session))
+            let idle = await waitUntil { !brain.isTaskOpen }
+            XCTAssertTrue(idle)
+            let expected: InputAction = partial ? .text("12345678") : .key(try XCTUnwrap(KeyChord("tab")))
+            XCTAssertEqual(sink.actions, [expected])
+            XCTAssertEqual(calls.count, 1)
+            XCTAssertEqual(events.events.last?.reason, .focusChanged)
+            XCTAssertFalse(brain.gate.isCurrent(session))
+        }
+    }
+
     func testStaleInitialScreenStillCannotStartPlanning() async throws {
         let frames = LaggingFrames(), sink = RecordingSink(), events = Collector(), calls = Counter()
         frames.freezeClock()

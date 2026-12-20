@@ -129,6 +129,8 @@ enum HandsFreeSpeechMode: String, CaseIterable {
 
 enum ContinuousTalkStatus: Equatable {
     case ready
+    case awaitingSpeechBoundary
+    case notice(String)
     case ended(String)
 }
 

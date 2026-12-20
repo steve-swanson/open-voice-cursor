@@ -10,6 +10,10 @@ import SkySteerCore
     enum Vision: Equatable { case unchecked, checking, passed, failed(String) }
     /// Live capture state of an in-flight spoken utterance, separate from `hud.phase` so noise does not erase status cards.
     enum VoiceActivity: Equatable { case idle, speaking, transcribing }
+    enum SpeechBoundaryStatus: Equatable {
+        case waiting
+        case resumed(String)
+    }
 
     @Published private(set) var mode: Mode = .idle
     @Published private(set) var hud = HUDState()
@@ -30,6 +34,7 @@ import SkySteerCore
     /// still closed.
     @Published private(set) var talkPending = false
     @Published private(set) var continuousTalk = false
+    @Published private(set) var speechBoundaryStatus: SpeechBoundaryStatus?
     @Published private(set) var starting = false
     @Published private var checkingExecuteAccess = false
     /// Records subsequent tasks locally while turned on. Stays as the user left it, off until then.
@@ -447,6 +452,15 @@ import SkySteerCore
                     self.talkPending = false
                     self.talking = true
                     self.hud.voiceWaiting()
+                case .awaitingSpeechBoundary:
+                    self.speechBoundaryStatus = .waiting
+                case .notice(let message):
+                    self.speechBoundaryStatus = .resumed(message)
+                    Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(3))
+                        guard let self, request == self.talkRequest, self.speechBoundaryStatus == .resumed(message) else { return }
+                        self.speechBoundaryStatus = nil
+                    }
                 case .ended(let message):
                     self.voidTalk()
                     self.notice = message
@@ -492,6 +506,7 @@ import SkySteerCore
         talkRequest += 1
         talkPending = false
         continuousTalk = false
+        speechBoundaryStatus = nil
         handsFreeVoice = .idle
         syncVoiceActivity()
         guard talking else { return }
@@ -592,6 +607,9 @@ import SkySteerCore
         guard generation == self.generation else { return }
         if let stoppedThroughTicket, event.run < stoppedThroughTicket, event.reason != .listeningLost { return }
         hud.apply(event)
+        if event.kind == .instruction, hud.run == event.run, hud.phase == .planning, case .resumed = speechBoundaryStatus {
+            speechBoundaryStatus = nil
+        }
         // Taking over or stopping a task leaves the microphone as it is. Without the monitor no words can act any more.
         if event.reason == .listeningLost, talking { closeTalk() }
     }

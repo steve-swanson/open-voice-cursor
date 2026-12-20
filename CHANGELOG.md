@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Live Talk can recover from a changed target, window, or focus in the same app by replanning from a fresh screen. Earlier input stays recorded and later confirmed instructions keep their order.
+- Minimal delay can keep listening after an idle fragment expires. The capsule shows when it is waiting for the existing transcript item to close and asks you to repeat speech from that item. A later instruction must be independently confirmed.
+
 ### Changed
 
 - The app is now called Open Voice Cursor and the repository is `voice-cursor/open-voice-cursor`. It was developed as SkySteer; the bundle ID, executable name, Swift modules and the `~/Library/Logs/SkySteer` folder keep the old name, so existing permissions, saved keys and logs carry over.

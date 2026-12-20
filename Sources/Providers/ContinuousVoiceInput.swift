@@ -6,7 +6,8 @@ import Foundation
 /// before opening a fresh instance under new consent. An ended session never resumes or replays its buffer.
 /// There is no client-side listening deadline. Provider closure, exhausted classification attempts, and the
 /// 16 KiB combined limit on pending and archived ignored speech end the session. Unresolved words expire
-/// after 20 seconds by default. Closed speech can stay for scope without an expiry. Only its last 384 UTF-8
+/// after 20 seconds by default. Idle Minimal delay can retain expired speech solely for scope checks.
+/// Closed speech can stay for scope without an expiry. Only its last 384 UTF-8
 /// bytes can remain in the verbatim reply window. Earlier bytes accompany classification as context.
 @MainActor
 package final class ContinuousVoiceInput {
@@ -52,6 +53,8 @@ package final class ContinuousVoiceInput {
 
     /// Partial speech is exposed only to an explicitly enabled, read-only preparation consumer.
     package var onPreparationCandidate: (@MainActor (PreparationCandidate?) -> Void)?
+    /// The consumer owns the queue and can permit recovery only while no confirmed work is in flight.
+    package var canRecoverIdleExpiry: (@MainActor () -> Bool)?
 
     package enum BoundaryOutcome: String, Sendable {
         case wait, held, append, correction, cancel, ignore, stale, superseded, invalid, failed
@@ -67,7 +70,7 @@ package final class ContinuousVoiceInput {
 
     package enum Failure: String, Error, Sendable {
         case handshakeTimeout, providerError, disconnected, invalidPCM, microphone, audioEnded
-        case invalidTranscript, transcriptLimit, classifierUnavailable, pendingSpeechExpired, audioLimit
+        case invalidTranscript, transcriptLimit, classifierUnavailable, pendingSpeechExpired, speechBoundaryTimeout, audioLimit
     }
 
     package enum Event: Sendable {
@@ -77,6 +80,9 @@ package final class ContinuousVoiceInput {
         case correction(Instruction)
         case cancel(Instruction)
         case metric(Metric)
+        case idleSpeechExpired
+        case awaitingSpeechBoundary
+        case speechBoundaryReconciled(repeatSpeech: Bool)
         case failed(Failure)
     }
 
@@ -89,6 +95,7 @@ package final class ContinuousVoiceInput {
         let shutdownTimeout: Duration
         let quietPeriod: Duration
         let pendingSpeechTimeout: Duration
+        let speechBoundaryTimeout: Duration
         let burstCapacity: Int
         let tokenInterval: Duration
 
@@ -96,6 +103,7 @@ package final class ContinuousVoiceInput {
                      decisionDelay: Duration = .zero, classificationTimeout: Duration = .seconds(7),
                      handshakeTimeout: Duration = .seconds(8), shutdownTimeout: Duration = .seconds(2),
                      quietPeriod: Duration = .milliseconds(1_250), pendingSpeechTimeout: Duration = .seconds(20),
+                     speechBoundaryTimeout: Duration = .seconds(8),
                      burstCapacity: Int = 9, tokenInterval: Duration = .milliseconds(600)) {
             precondition(burstCapacity > 0 && tokenInterval > .zero)
             self.minimumInterval = minimumInterval
@@ -106,6 +114,7 @@ package final class ContinuousVoiceInput {
             self.shutdownTimeout = shutdownTimeout
             self.quietPeriod = quietPeriod
             self.pendingSpeechTimeout = pendingSpeechTimeout
+            self.speechBoundaryTimeout = speechBoundaryTimeout
             self.burstCapacity = burstCapacity
             self.tokenInterval = tokenInterval
         }
@@ -180,9 +189,19 @@ package final class ContinuousVoiceInput {
     private var recoveryCheck: (input: VoiceBoundaryInput, recovery: Recovery)?
     private var heldApproval: HeldApproval?
     private var minimalItemEnd: Int?
+    private enum ExpiredSpeech {
+        case awaitingItemEnd(until: ContinuousClock.Instant, heardWords: Bool)
+        case closed(through: Int)
+    }
+    private var expiredSpeech: ExpiredSpeech?
+    private var expiredPrefixBytes: Int? {
+        guard case .closed(let through) = expiredSpeech else { return nil }
+        return through - consumed
+    }
     /// A strict check that waited at this exact word edge. Only a reconciled item ending can reopen it.
     private var deferredWordEdgeCheck: Check?
     private var pendingWords: [PendingWords] = []
+    private var pendingBeganIdle = false
     private var expiryAt: ContinuousClock.Instant?
     private var consumed = 0
     private var endOffset = 0
@@ -299,6 +318,7 @@ package final class ContinuousVoiceInput {
         recoveryCheck = nil
         heldApproval = nil
         deferredWordEdgeCheck = nil
+        expiredSpeech = nil
         pendingWords.removeAll()
         expiryTimer?.cancel()
         expiryTimer = nil
@@ -350,7 +370,9 @@ package final class ContinuousVoiceInput {
     }
 
     private func receive(_ event: LiveHandsFreeInput.Observation) {
-        guard state == .listening, !expirePending(at: .now) else { return }
+        guard state == .listening else { return }
+        _ = expirePending(at: .now)
+        guard state == .listening else { return }
         switch event {
         case .ready(let at):
             ready = true
@@ -373,7 +395,16 @@ package final class ContinuousVoiceInput {
             endOffset += bytes
             pending += delta
             let lastWordEnd = Self.lastWordEnd(in: delta, totalBytes: bytes)
+            // Deltas of an expired item remain scope only until its final text reconciles with all its deltas.
+            if case .awaitingItemEnd(let until, let heardWords) = expiredSpeech {
+                expiredSpeech = .awaitingItemEnd(until: until, heardWords: heardWords || lastWordEnd != nil)
+                observe(.metric(.delta(endOffset: endOffset, hasWords: lastWordEnd != nil, at: at)))
+                return
+            }
             if let lastWordEnd {
+                if pendingWords.isEmpty {
+                    pendingBeganIdle = mode == .minimalDelay && canRecoverIdleExpiry?() == true
+                }
                 pendingWords.append(.init(endOffset: endOffset - bytes + lastWordEnd, receivedAt: at))
                 updateExpiry()
                 guard !expirePending(at: .now) else { return }
@@ -388,6 +419,13 @@ package final class ContinuousVoiceInput {
         case .transcriptItemEnded:
             guard mode == .minimalDelay else { return }
             minimalItemEnd = endOffset
+            if case .awaitingItemEnd(_, let heardWords) = expiredSpeech {
+                expiredSpeech = .closed(through: endOffset)
+                updateExpiry()
+                rememberPause()
+                observe(.speechBoundaryReconciled(repeatSpeech: heardWords))
+                return
+            }
             let now = ContinuousClock.now
             if releaseHeldApproval(at: now) || recheckEndedWordEdge(at: now) { schedule() }
         case .decision(let source, let affirmative, let at):
@@ -419,7 +457,7 @@ package final class ContinuousVoiceInput {
         let punctuation = delta.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars
         let singlePunctuation = punctuation.count == 1 && punctuation.first.map(CharacterSet.punctuationCharacters.contains) == true
         guard hasWords || terminal || singlePunctuation else { return }
-        guard closedIgnoreBytes == nil, proposedIgnoreBytes == nil,
+        guard expiredSpeech == nil, closedIgnoreBytes == nil, proposedIgnoreBytes == nil,
               !flights.values.contains(where: { $0.check.exclusive }), pending.utf8.count <= 512 else {
             return clearPreparation()
         }
@@ -444,7 +482,7 @@ package final class ContinuousVoiceInput {
 
     /// Called by the opt-in consumer once the preceding action has succeeded.
     package func recentPreparationCandidate() -> PreparationCandidate? {
-        guard state == .listening, onPreparationCandidate != nil, !pendingWords.isEmpty, recoveryCheck == nil,
+        guard state == .listening, onPreparationCandidate != nil, expiredSpeech == nil, !pendingWords.isEmpty, recoveryCheck == nil,
               closedIgnoreBytes == nil, proposedIgnoreBytes == nil,
               !flights.values.contains(where: { $0.check.exclusive }) else { return nil }
         prunePreparation(at: .now)
@@ -488,7 +526,12 @@ package final class ContinuousVoiceInput {
     }
 
     private func updateExpiry() {
-        let due = pendingWords.first?.receivedAt.advanced(by: timing.pendingSpeechTimeout)
+        let due: ContinuousClock.Instant?
+        if case .awaitingItemEnd(let until, _) = expiredSpeech {
+            due = until
+        } else {
+            due = pendingWords.first?.receivedAt.advanced(by: timing.pendingSpeechTimeout)
+        }
         guard due != expiryAt else { return }
         expiryTimer?.cancel()
         expiryTimer = nil
@@ -505,7 +548,44 @@ package final class ContinuousVoiceInput {
     @discardableResult
     private func expirePending(at: ContinuousClock.Instant) -> Bool {
         guard let expiryAt, expiryAt <= at else { return false }
-        fail(.pendingSpeechExpired)
+        if case .awaitingItemEnd = expiredSpeech {
+            fail(.speechBoundaryTimeout)
+            return true
+        }
+        // A successor already in the buffer, or a second timeout before an independent action,
+        // could be unresolved scope rather than an isolated idle fragment.
+        guard pendingBeganIdle, expiredSpeech == nil, isQuiet(at: at),
+              minimalItemEnd.map({ $0 <= consumed || $0 == endOffset }) ?? true,
+              canRecoverIdleExpiry?() == true else {
+            fail(.pendingSpeechExpired)
+            return true
+        }
+        let reconciled = minimalItemEnd == endOffset
+        if reconciled {
+            expiredSpeech = .closed(through: endOffset)
+        } else {
+            // The original deadline still revokes the words. This bounds only the wait for the existing item receipt.
+            let until = expiryAt.advanced(by: timing.speechBoundaryTimeout)
+            guard at < until else {
+                fail(.speechBoundaryTimeout)
+                return true
+            }
+            expiredSpeech = .awaitingItemEnd(until: until, heardWords: false)
+        }
+        (heldApproval, deferredWordEdgeCheck, recoveryCheck, proposedIgnoreBytes) = (nil, nil, nil, nil)
+        (firstUnchecked, decisionDue, waitingOffset, quietCheckedOffset) = (nil, nil, nil, nil)
+        resolvedThrough = lastCheckID
+        pendingWords.removeAll()
+        updateExpiry()
+        cancelCheckTimer()
+        // Hold flight slots until they actually return. Cancellation alone cannot fence a late classifier.
+        for id in flights.keys {
+            flights[id]?.timedOut = true
+            flights[id]?.task.cancel()
+            flights[id]?.watchdog.cancel()
+        }
+        clearPreparation()
+        observe(reconciled ? .idleSpeechExpired : .awaitingSpeechBoundary)
         return true
     }
 
@@ -516,6 +596,10 @@ package final class ContinuousVoiceInput {
 
     private var canStartCheck: Bool {
         if flights.isEmpty { return true }
+        if expiredSpeech != nil {
+            // A retired flight may still be unwinding while fresh speech is checked in the free slot.
+            return flights.count < 2 && flights.values.allSatisfy(\.timedOut)
+        }
         // Scope verification and quiet rechecks keep the original single-flight contract.
         return flights.count < 2 && recoveryCheck == nil && firstUnchecked != nil
             && proposedIgnoreBytes == nil && closedIgnoreBytes == nil
@@ -613,9 +697,9 @@ package final class ContinuousVoiceInput {
                 quietCheckedOffset = endOffset
             }
             if isQuiet(at: at) { rememberPause() }
-            let allowsIgnoreExtension = closedIgnoreBytes != nil && proposedIgnoreBytes == nil
+            let allowsIgnoreExtension = expiredSpeech == nil && closedIgnoreBytes != nil && proposedIgnoreBytes == nil
             // Exclude open numeric and punctuated tokens as well as scope and recovery checks.
-            let allowsDetachedComma = mode == .minimalDelay && minimalItemEnd != endOffset
+            let allowsDetachedComma = mode == .minimalDelay && minimalItemEnd != endOffset && expiredSpeech == nil
                 && !quietRecheck && proposedIgnoreBytes == nil
                 && closedIgnoreBytes == nil && archivedClosedSpeech.isEmpty && pending.last?.isLetter == true
                 && pending.reversed().prefix(while: { !$0.isWhitespace }).allSatisfy(\.isLetter)
@@ -623,7 +707,7 @@ package final class ContinuousVoiceInput {
                                                     pending: pending,
                                                     pauseOffsets: pauses.map { $0 - consumed },
                                                     quietRecheck: quietRecheck,
-                                                    proposedIgnoreBytes: proposedIgnoreBytes ?? closedIgnoreBytes,
+                                                    proposedIgnoreBytes: expiredPrefixBytes ?? proposedIgnoreBytes ?? closedIgnoreBytes,
                                                     allowsIgnoreExtension: allowsIgnoreExtension ? true : nil,
                                                     allowsDetachedCommaAppend: allowsDetachedComma ? true : nil),
                           endOffset: endOffset, recovery: nil)
@@ -831,7 +915,7 @@ package final class ContinuousVoiceInput {
         }
         guard let proposal else { return retry(.failed, check: check, at: at) }
         classifierFailures = 0
-        if archivedClosedSpeech.isEmpty, proposal.kind == recovery.kind,
+        if expiredSpeech == nil, archivedClosedSpeech.isEmpty, proposal.kind == recovery.kind,
            proposal.kind == .cancel || proposal.kind == .correction,
            proposal.prefix.utf8.elementsEqual(check.input.pending.utf8),
            proposal.prefix.utf8.elementsEqual(recovery.prefix.utf8) {
@@ -880,12 +964,15 @@ package final class ContinuousVoiceInput {
         heldApproval = nil
         deferredWordEdgeCheck = nil
         closedIgnoreBytes = nil
+        expiredSpeech = nil
         let instructionDeadline = expiryAt
         consumed += prefix.utf8.count
         pending = String(pending[end...])
         pauses.removeAll { $0 <= consumed }
         // Words left from a partially consumed delta keep their original arrival time.
         pendingWords.removeAll { $0.endOffset <= consumed }
+        // Any unresolved suffix may qualify the instruction about to be handed off.
+        pendingBeganIdle = false
         updateExpiry()
         recentContext = Self.contextTail(recentContext + archivedClosedSpeech + prefix)
         archivedClosedSpeech = ""

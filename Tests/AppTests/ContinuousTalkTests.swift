@@ -142,6 +142,127 @@ import XCTest
         XCTAssertEqual(trial.planner.calls, 0)
     }
 
+    func testMinimalDelayExpiryKeepsOnlyIdleTalkOpen() async throws {
+        for working in [false, true] {
+            let trial = await makeTrial(.minimalDelay, pendingTimeout: .milliseconds(250), quietPeriod: .milliseconds(30))
+            trial.planner.script = [["wait 3000", "click 40 40"]]
+            try await trial.startTalk()
+            let voice = try XCTUnwrap(trial.connections.first)
+            if working {
+                for (index, words) in ["Review the sample.", " Select a sample."].enumerated() {
+                    voice.delta(index + 1, words)
+                    await until { await voice.boundary.pending == words }
+                    await voice.boundary.answer(.append, words)
+                }
+                await until { trial.events.kinds.contains(.command) }
+            }
+            let fragment = working ? " While the panel" : "While the panel"
+            voice.delta(3, fragment)
+            await until { await voice.boundary.pending == fragment }
+            if working {
+                await until { !trial.app.talking }
+                XCTAssertTrue(trial.app.notice?.contains("20 seconds") == true)
+                XCTAssertEqual(trial.planner.calls, 1)
+            } else {
+                await until { trial.app.speechBoundaryStatus == .waiting }
+                XCTAssertTrue(trial.app.talking)
+                XCTAssertEqual(trial.app.hud.phase, .listening)
+                XCTAssertEqual(trial.planner.calls, 0)
+                XCTAssertEqual(voice.audio.starts, 1)
+                XCTAssertEqual(voice.audio.stops, 0)
+                trial.app.stop()
+            }
+            await voice.boundary.answer(.append, fragment)
+            await trial.close(voice)
+            XCTAssertFalse(trial.app.talking)
+            XCTAssertNil(trial.app.speechBoundaryStatus)
+            XCTAssertTrue(trial.sink.actions.isEmpty)
+            XCTAssertEqual(trial.connections.count, 1)
+        }
+    }
+
+    func testExpiredPreparedReplyStaysFencedWhileHUDWaitsForTheReceipt() async throws {
+        let trial = await makeTrial(.minimalDelay, pendingTimeout: .milliseconds(250), quietPeriod: .milliseconds(30), prepare: true)
+        try await trial.startTalk()
+        let voice = try XCTUnwrap(trial.connections.first)
+        let fragment = "Open the sample panel."
+        voice.delta(1, fragment)
+        await until { trial.preparation.sends == 1 }
+        await until { await voice.boundary.pending == fragment }
+        await until { trial.app.speechBoundaryStatus == .waiting }
+
+        let app = trial.app
+        func bubble() -> HUDBubbleContent? {
+            HUDPresentation.make(
+                hud: app.hud, mode: app.mode, starting: app.starting, talking: app.talking, holding: app.holding,
+                talkPending: app.talkPending, microphoneRefused: false, continuousTalk: app.continuousTalk,
+                speechBoundaryStatus: app.speechBoundaryStatus, isRecording: app.isRecording, notice: app.notice,
+                talkHint: app.talkHint, talkKeyName: app.talkKey.name, typing: false, answerOpen: false,
+                canContinue: app.canContinue, hovered: .microphone
+            ).bubble
+        }
+        XCTAssertEqual(bubble(), .status(label: "Waiting for a speech break", detail: "You may need to repeat your instruction.",
+                                           tone: .accent, action: nil))
+        trial.preparation.complete()
+        await voice.boundary.answer(.append, fragment)
+        let tail = " Select the sample."
+        voice.delta(2, tail)
+        await until { voice.offsets.last == (fragment + tail).utf8.count }
+        voice.finishAudioItem()
+        await until { voice.socket.sentTypes.last == "input_audio_buffer.commit" }
+        voice.reconcileItem(text: fragment + tail)
+        let resumed = "Still listening. Please repeat the instruction."
+        await until { app.speechBoundaryStatus == .resumed(resumed) }
+        XCTAssertEqual(bubble(), .status(label: "Listening", detail: resumed, tone: .accent, action: nil))
+        XCTAssertTrue(app.talking)
+        XCTAssertEqual(trial.connections.count, 1)
+        XCTAssertFalse(trial.preparations.contains(.reused))
+        XCTAssertFalse(trial.events.kinds.contains(.instruction))
+        XCTAssertEqual(trial.planner.calls, 0)
+        XCTAssertTrue(trial.sink.actions.isEmpty)
+
+        trial.planner.script = [["wait 3000"]]
+        let fresh = "Open the drawing tools."
+        let expired = fragment + tail
+        let snapshot = expired + " " + fresh
+        voice.delta(3, fresh, item: "next")
+        await until { await voice.boundary.pending == snapshot }
+        await voice.boundary.answer(.freshAppend, snapshot)
+        await until { await voice.boundary.pending == snapshot }
+        await voice.boundary.answer(.ignore, expired)
+        await until { app.hud.phase == .checking }
+        XCTAssertEqual(trial.events.all.filter { $0.kind == .instruction }.compactMap(\.note), [" " + fresh])
+        XCTAssertNil(app.speechBoundaryStatus)
+        XCTAssertEqual(bubble(), .status(label: "Working", detail: app.hud.detail, tone: .accent, action: nil))
+        app.stop()
+        XCTAssertNil(app.speechBoundaryStatus)
+        await trial.close(voice)
+    }
+
+    func testStopTypingAndEndSessionFenceALateBoundaryReceipt() async throws {
+        for close in [{ (app: AppModel) in app.stop() }, { $0.pauseForTyping() }, { $0.endSession() }] {
+            let trial = await makeTrial(.minimalDelay, pendingTimeout: .milliseconds(250), quietPeriod: .milliseconds(30))
+            try await trial.startTalk()
+            let voice = try XCTUnwrap(trial.connections.first)
+            let fragment = "While the panel"
+            voice.delta(1, fragment)
+            await until { await voice.boundary.pending == fragment }
+            voice.finishAudioItem()
+            await until { voice.socket.sentTypes.last == "input_audio_buffer.commit" }
+            await until { trial.app.speechBoundaryStatus == .waiting }
+            close(trial.app)
+            voice.reconcileItem(text: fragment)
+            await voice.boundary.answer(.append, fragment)
+            await trial.close(voice)
+            XCTAssertFalse(trial.app.talking)
+            XCTAssertNil(trial.app.speechBoundaryStatus)
+            XCTAssertFalse(trial.app.notice?.contains("Still listening") == true)
+            XCTAssertEqual(trial.connections.count, 1)
+            XCTAssertEqual(trial.planner.calls, 0)
+            XCTAssertTrue(trial.sink.actions.isEmpty)
+        }
+    }
+
     func testEscapeWhileWorkingKeepsRealPauseContext() async throws {
         let trial = await makeTrial(.live)
         trial.planner.script = [["wait 3000"], ["done"]]
@@ -314,8 +435,9 @@ import XCTest
     }
 
     private func makeTrial(_ mode: HandsFreeSpeechMode, pendingTimeout: Duration = .seconds(20),
+                           quietPeriod: Duration = .milliseconds(1_250),
                            allowHold: Bool = false, prepare: Bool = false) async -> Trial {
-        let trial = await Trial(mode, pendingTimeout: pendingTimeout, allowHold: allowHold, prepare: prepare)
+        let trial = await Trial(mode, pendingTimeout: pendingTimeout, quietPeriod: quietPeriod, allowHold: allowHold, prepare: prepare)
         addTeardownBlock { await trial.run.shutdown() }
         return trial
     }
@@ -345,7 +467,7 @@ import XCTest
         var connections: [Connection] = []
         var run: LiveBrainRun!
 
-        init(_ mode: HandsFreeSpeechMode, pendingTimeout: Duration, allowHold: Bool, prepare: Bool) async {
+        init(_ mode: HandsFreeSpeechMode, pendingTimeout: Duration, quietPeriod: Duration, allowHold: Bool, prepare: Bool) async {
             backend.savedHandsFreeSpeechMode = mode.rawValue
             backend.preparePlansEarly = prepare
             app = await connectedModel(backend)
@@ -373,7 +495,7 @@ import XCTest
                 return ContinuousVoiceInput(audio: audio, socket: connection.socket, classifier: connection.boundary,
                                             mode: mode, timing: .init(minimumInterval: .milliseconds(10),
                                                 fallbackDelay: .milliseconds(15), shutdownTimeout: .milliseconds(100),
-                                                pendingSpeechTimeout: pendingTimeout)) { event in
+                                                quietPeriod: quietPeriod, pendingSpeechTimeout: pendingTimeout)) { event in
                     if case .metric(.delta(let offset, _, _)) = event { connection.offsets.append(offset) }
                     if case .metric(.boundaryResult(_, _, let outcome, _)) = event { connection.boundaryOutcomes.append(outcome) }
                     observe(event)
@@ -484,13 +606,23 @@ import XCTest
                 socket.push(#"{"type":"session.started"}"#)
             }
         }
-        func delta(_ index: Int, _ text: String) {
+        func delta(_ index: Int, _ text: String, item: String = "fixture") {
             var packet: [String: Any] = ["type": "session.input_transcript.delta", "event_id": "sample-\(index)",
                                          "start_ms": index * 100, "end_ms": index * 100 + 99, "delta": text]
             if mode == .minimalDelay {
                 packet["type"] = "conversation.item.input_audio_transcription.delta"
-                packet["item_id"] = "fixture"
+                packet["item_id"] = item
             }
+            socket.push(String(decoding: try! JSONSerialization.data(withJSONObject: packet), as: UTF8.self))
+        }
+        func finishAudioItem() {
+            audio.feed(Data(repeating: 127, count: 4_800))
+            audio.feed(Data(repeating: 0, count: 38_400))
+        }
+        func reconcileItem(text: String) {
+            socket.push(#"{"type":"input_audio_buffer.committed","event_id":"commit","item_id":"fixture"}"#)
+            let packet = ["type": "conversation.item.input_audio_transcription.completed", "event_id": "final",
+                          "item_id": "fixture", "transcript": text]
             socket.push(String(decoding: try! JSONSerialization.data(withJSONObject: packet), as: UTF8.self))
         }
     }
@@ -526,7 +658,7 @@ import XCTest
             lock.withLock { stopCount += 1 }
             pipe.continuation.finish()
         }
-        func feed() { pipe.continuation.yield(Data([0, 127])) }
+        func feed(_ data: Data = Data([0, 127])) { pipe.continuation.yield(data) }
     }
 
     private final class HeldTransport: @unchecked Sendable {

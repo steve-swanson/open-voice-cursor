@@ -324,9 +324,121 @@ final class ContinuousVoiceInputTests: XCTestCase {
         await waitUntil { trial.audio.starts == 1 }
     }
 
-    private func minimalDelta(_ id: Int, _ text: String) -> String {
+    func testIdleExpiryFencesAnOldCheckAndRequiresSeparatelyConfirmedSpeech() async {
+        let trial = Trial(minimalDelay: true, timing: .init(minimumInterval: .milliseconds(10),
+                                                           fallbackDelay: .milliseconds(10), quietPeriod: .milliseconds(25),
+                                                           pendingSpeechTimeout: .milliseconds(300)))
+        trial.input.canRecoverIdleExpiry = { true }
+        await startMinimal(trial)
+        let fragment = "While the sample"
+        let tail = " is open"
+        trial.socket.push(minimalDelta(1, fragment))
+        await waitUntil { await trial.classifier.inputs.count == 1 }
+        await waitUntil { trial.events.all.contains { if case .awaitingSpeechBoundary = $0 { return true }; return false } }
+        XCTAssertTrue(trial.failures.isEmpty)
+        guard trial.failures.isEmpty else {
+            await trial.classifier.answer(.init(kind: .append, prefix: fragment))
+            return
+        }
+
+        trial.socket.push(minimalDelta(2, tail))
+        await finishMinimalItem(trial, text: fragment + tail)
+        await waitUntil { trial.events.all.contains { if case .speechBoundaryReconciled(true) = $0 { return true }; return false } }
+        trial.socket.push(minimalDelta(3, " never", item: "first"))
+        let next = " Select the sample."
+        let snapshot = fragment + tail + next
+        trial.socket.push(minimalDelta(4, String(next.dropFirst()), item: "second"))
+        await waitUntil { await trial.classifier.inputs.count == 2 }
+        let scoped = await trial.classifier.inputs.last
+        XCTAssertEqual(scoped?.pending, snapshot)
+        XCTAssertEqual(scoped?.proposedIgnoreBytes, (fragment + tail).utf8.count)
+        XCTAssertTrue(trial.instructions.isEmpty)
+        await trial.classifier.answer(.init(kind: .freshAppend, prefix: snapshot), request: 2)
+        await waitUntil { await trial.classifier.inputs.count == 3 }
+        let unhinted = await trial.classifier.inputs.last
+        XCTAssertEqual(unhinted?.pending, snapshot)
+        XCTAssertNil(unhinted?.proposedIgnoreBytes)
+        await trial.classifier.answer(.init(kind: .ignore, prefix: fragment + tail), request: 3)
+        await waitUntil { trial.instructions.count == 1 }
+        await trial.classifier.answer(.init(kind: .append, prefix: fragment), request: 1)
+        XCTAssertEqual(trial.instructions.map(\.text), [next])
+        XCTAssertTrue(trial.failures.isEmpty)
+        await trial.input.teardown()
+    }
+
+    func testOpenExpiredItemStopsWhenBackgroundNoisePreventsABoundary() async {
+        let trial = Trial(minimalDelay: true, timing: .init(minimumInterval: .milliseconds(10),
+                                                           fallbackDelay: .milliseconds(10), quietPeriod: .milliseconds(25),
+                                                           pendingSpeechTimeout: .milliseconds(200),
+                                                           speechBoundaryTimeout: .milliseconds(450)))
+        trial.input.canRecoverIdleExpiry = { true }
+        await startMinimal(trial)
+        trial.audio.feed(pcm(loud: true, seconds: 0.5))
+        let fragment = "While the sample"
+        trial.socket.push(minimalDelta(1, fragment))
+        await waitUntil { await trial.classifier.inputs.count == 1 }
+        await waitUntil { trial.events.all.contains { if case .awaitingSpeechBoundary = $0 { return true }; return false } }
+        try? await Task.sleep(for: .milliseconds(330))
+        trial.audio.feed(pcm(loud: true, seconds: 0.5))
+        let tail = " Open the panel."
+        trial.socket.push(minimalDelta(2, tail))
+        await waitUntil { trial.deltaOffsets.last == (fragment + tail).utf8.count }
+        await waitUntil(0.3) { trial.failures == [.speechBoundaryTimeout] }
+        XCTAssertFalse(trial.socket.sentTypes.contains("input_audio_buffer.commit"))
+        XCTAssertTrue(trial.instructions.isEmpty)
+        let delivered = trial.events.all.count
+        trial.socket.push(minimalFinal(fragment + tail))
+        await trial.classifier.answer(.init(kind: .append, prefix: fragment))
+        await trial.input.teardown()
+        XCTAssertEqual(trial.events.all.count, delivered)
+    }
+
+    func testAlreadyReconciledItemExpiresWithoutWaitingForAnotherBoundary() async {
+        let trial = Trial(minimalDelay: true, timing: .init(minimumInterval: .milliseconds(10),
+                                                           fallbackDelay: .milliseconds(10), quietPeriod: .milliseconds(25),
+                                                           pendingSpeechTimeout: .milliseconds(300),
+                                                           speechBoundaryTimeout: .milliseconds(100)))
+        trial.input.canRecoverIdleExpiry = { true }
+        await startMinimal(trial)
+        let fragment = "While the sample"
+        trial.socket.push(minimalDelta(1, fragment))
+        await waitUntil { await trial.classifier.inputs.count == 1 }
+        await finishMinimalItem(trial, text: fragment)
+        await waitUntil { trial.events.all.contains { if case .idleSpeechExpired = $0 { return true }; return false } }
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertFalse(trial.events.all.contains { if case .awaitingSpeechBoundary = $0 { return true }; return false })
+        XCTAssertTrue(trial.failures.isEmpty)
+        XCTAssertTrue(trial.instructions.isEmpty)
+        await trial.classifier.answer(.init(kind: .append, prefix: fragment))
+        await trial.input.teardown()
+    }
+
+    func testExpiredDictationRemainsScopeEvenIfAClassifierProposesAFreshAction() async {
+        let trial = Trial(minimalDelay: true, timing: .init(minimumInterval: .milliseconds(10),
+                                                           fallbackDelay: .milliseconds(10), quietPeriod: .milliseconds(25),
+                                                           pendingSpeechTimeout: .milliseconds(300)))
+        trial.input.canRecoverIdleExpiry = { true }
+        await startMinimal(trial)
+        let dictation = "In the sample field, type"
+        trial.socket.push(minimalDelta(1, dictation))
+        await answer(trial, 1, pending: dictation, kind: .append, prefix: dictation)
+        await waitUntil { trial.outcomes.contains(.held) }
+        await waitUntil { trial.events.all.contains { if case .awaitingSpeechBoundary = $0 { return true }; return false } }
+        await finishMinimalItem(trial, text: dictation)
+        await waitUntil { trial.events.all.contains { if case .speechBoundaryReconciled(false) = $0 { return true }; return false } }
+        let quoted = " Open the panel."
+        let snapshot = dictation + quoted
+        trial.socket.push(minimalDelta(2, String(quoted.dropFirst()), item: "second"))
+        await answer(trial, 2, pending: snapshot, kind: .freshAppend, prefix: snapshot)
+        await answer(trial, 3, pending: snapshot, kind: .append, prefix: snapshot)
+        await waitUntil { trial.failures == [.pendingSpeechExpired] }
+        XCTAssertTrue(trial.instructions.isEmpty)
+        await trial.input.teardown()
+    }
+
+    private func minimalDelta(_ id: Int, _ text: String, item: String = "first") -> String {
         TranscriptionProtocol.json(["type": "conversation.item.input_audio_transcription.delta",
-                                    "event_id": "delta-\(id)", "item_id": "first", "delta": text])
+                                    "event_id": "delta-\(id)", "item_id": item, "delta": text])
     }
 
     private func finishMinimalItem(_ trial: Trial, text: String) async {

@@ -264,6 +264,7 @@ struct HUDView: View {
             voiceAvailable: model.supportsVoice,
             voiceActivity: model.voiceActivity,
             continuousTalk: model.continuousTalk,
+            speechBoundaryStatus: model.speechBoundaryStatus,
             isRecording: model.isRecording,
             notice: model.notice,
             talkHint: model.talkHint,

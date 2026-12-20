@@ -199,9 +199,10 @@ struct ContinuousTrial {
                     if let ticket = brain.gate.revokeIncremental(session) {
                         brain.stopTask(.speechLost, advance: false, ticket: ticket)
                     }
-                case .level: break
+                case .level, .idleSpeechExpired, .awaitingSpeechBoundary, .speechBoundaryReconciled: break
                 }
             }
+            continuous?.canRecoverIdleExpiry = { [weak brain] in brain?.canRecoverIdleSpeech(session: session) == true }
             if prepare, let continuous {
                 continuous.onPreparationCandidate = { [weak brain] candidate in
                     brain?.offerPlanPreparation(candidate, session: session)
