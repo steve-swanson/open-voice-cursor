@@ -8,6 +8,7 @@ struct LiveRequest: @unchecked Sendable {
     let frame: LiveFrame
     /// The reply this request goes on from, when nothing happened that the model does not know of.
     let chain: LiveSocket.Chain?
+    var incremental = false
     /// What is in front and has the keyboard, in fixed technical names.
     var focus = ""
     var detail: FrameDetail?
@@ -26,7 +27,8 @@ struct LiveRequest: @unchecked Sendable {
         case .responses:
             return try LiveAPI.request(options: options, key: key,
                                        body: LiveAPI.body(options: options, history: history, words: nil, frame: frame,
-                                                          focus: focus, detail: detail, notes: notes, earlier: earlier))
+                                                          focus: focus, detail: detail, notes: notes, earlier: earlier,
+                                                          incremental: incremental))
         case .chatCompletions:
             let body = LiveAPI.chatBody(options: options, history: history, frame: frame, focus: focus)
             return try LiveAPI.chatRequest(options: options, body: body)
@@ -34,14 +36,16 @@ struct LiveRequest: @unchecked Sendable {
     }
 
     /// One `response.create`. With a chain it carries only what is new since that reply.
-    func message(chain: LiveSocket.Chain?, lane: String) throws -> Data {
+    func message(chain: LiveSocket.Chain?, lane: String, sorted: Bool = false) throws -> Data {
         var body = LiveAPI.body(options: options, history: chain.map { Array(history[$0.from...]) } ?? history, words: nil, frame: frame,
-                                focus: focus, detail: detail, notes: chain == nil ? notes : nil, earlier: chain == nil ? earlier : [])
+                                focus: focus, detail: detail, notes: chain == nil ? notes : nil, earlier: chain == nil ? earlier : [],
+                                incremental: incremental)
         body["stream"] = nil
         body["type"] = "response.create"
         body["stream_id"] = lane
         body["previous_response_id"] = chain?.responseID
-        return try JSONSerialization.data(withJSONObject: body, options: .withoutEscapingSlashes)
+        return try JSONSerialization.data(withJSONObject: body,
+                                          options: sorted ? [.withoutEscapingSlashes, .sortedKeys] : .withoutEscapingSlashes)
     }
 }
 

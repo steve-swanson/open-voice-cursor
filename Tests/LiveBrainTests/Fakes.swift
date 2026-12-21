@@ -63,7 +63,8 @@ final class RecordingSink: InputSink, @unchecked Sendable {
     var ownsKeyboard = false
     /// What each field holds, for checking typed text.
     var texts: [ElementRef: String] = [:]
-    func text(of field: ElementRef) -> String? { texts[field] }
+    var onText: (() -> Void)?
+    func text(of field: ElementRef) -> String? { onText?(); return texts[field] }
     var running = ["Editor", "Notes"]
     func apps() -> [String] { running }
     var beforeOpening: (() -> Void)?
@@ -82,7 +83,7 @@ func known(_ label: String, role: String = "AXButton", isPassword: Bool = false,
 }
 
 /// A 200 x 120 frame filled with one gray level, optionally with a bright square drawn at `mark`.
-func makeFrame(id: Int, fill: UInt8 = 100, mark: CGRect? = nil, signature: [UInt8] = []) -> LiveFrame {
+func makeFrame(id: Int, fill: UInt8 = 100, mark: CGRect? = nil, signature: [UInt8] = [], capturedAt: Double? = nil) -> LiveFrame {
     let width = 200, height = 120
     var pixels = [UInt8](repeating: fill, count: width * height * 4)
     if let mark {
@@ -95,7 +96,7 @@ func makeFrame(id: Int, fill: UInt8 = 100, mark: CGRect? = nil, signature: [UInt
     }
     let geometry = LiveGeometry(display: CGRect(x: 0, y: 0, width: width, height: height),
                                 pixels: CGSize(width: width, height: height))
-    return LiveFrame(id: id, jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]), geometry: geometry, capturedAt: Double(id),
+    return LiveFrame(id: id, jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]), geometry: geometry, capturedAt: capturedAt ?? Double(id),
                      signature: signature, pixels: pixels, width: width, height: height)
 }
 

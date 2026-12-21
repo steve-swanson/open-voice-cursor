@@ -263,6 +263,8 @@ struct HUDView: View {
             microphoneRefused: model.wasRefused(.microphone),
             voiceAvailable: model.supportsVoice,
             voiceActivity: model.voiceActivity,
+            continuousTalk: model.continuousTalk,
+            speechBoundaryStatus: model.speechBoundaryStatus,
             isRecording: model.isRecording,
             notice: model.notice,
             talkHint: model.talkHint,
@@ -312,12 +314,19 @@ struct HUDView: View {
                 HStack(spacing: 4) {
                     typeControl
                     microphoneControl(viewModel)
+                    if model.continuousTalk {
+                        HUDCircleButton(label: "Stop", hint: "Stops GPT-Live and discards pending speech.",
+                                        action: model.stop) {
+                            Image(systemName: "stop.fill").font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(HUDGlassStyle.glyph(scheme))
+                        }
+                    }
                     endSessionControl
                 }
             } else {
                 Button(model.canStart ? "Start Now" : "Open Settings", action: model.canStart ? start : type)
                     .buttonStyle(PillButtonStyle(kind: .primary))
-                    .help(model.canStart ? "Open Voice Cursor clicks and types without asking. Esc takes over." : "Finish setting up Open Voice Cursor.")
+                    .help(startHint)
             }
         }
         .padding(.leading, 8)
@@ -327,6 +336,13 @@ struct HUDView: View {
         .hudGlass(in: HUDPillShape())
         .accessibilityElement(children: .contain)
         .accessibilityLabel(viewModel.showsLiveControls || model.hud.phase == .failed ? model.hud.title : "Open Voice Cursor Is Off")
+    }
+
+    private var startHint: String {
+        guard model.canStart else { return "Finish setting up Open Voice Cursor." }
+        let execute = "Open Voice Cursor clicks and types without asking. Esc takes over."
+        guard let speech = model.handsFreeSpeechMode, speech.isContinuous else { return execute }
+        return "\(execute) \(speech.warning)"
     }
 
     private func vikiBadge(_ viewModel: HUDPresentation) -> some View {

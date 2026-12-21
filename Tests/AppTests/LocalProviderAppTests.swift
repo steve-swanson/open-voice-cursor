@@ -11,6 +11,7 @@ import XCTest
         let backend = FakeBackend(environment: ["OPENAI_API_KEY": "sk-env-secret"], grants: .executeAndTalk)
         backend.keychain = "sk-keychain-secret"
         backend.savedProvider = "local"
+        backend.savedHandsFreeSpeechMode = HandsFreeSpeechMode.liveWithDecisions.rawValue
         backend.savedLocalPort = "11434"
         backend.savedLocalModel = "qwen2.5-vl"
         backend.detectedCoordinates = .thousandths
@@ -22,6 +23,10 @@ import XCTest
         XCTAssertEqual(model.draft.key, "")
         XCTAssertNil(model.draft.resolvedKey(environment: model.environment), "local must ignore OPENAI_API_KEY")
         XCTAssertFalse(model.supportsVoice)
+        XCTAssertNil(model.handsFreeSpeechMode)
+        XCTAssertFalse(model.canChangeHandsFreeSpeechMode)
+        model.setHandsFreeSpeechMode(.transcribe)
+        XCTAssertEqual(backend.savedHandsFreeSpeechMode, HandsFreeSpeechMode.liveWithDecisions.rawValue)
         XCTAssertNil(model.detectedLocalCoordinates)
 
         await model.verifyModel()
@@ -61,6 +66,8 @@ import XCTest
         // Typing works normally.
         model.submitTask("Open Notes")
         XCTAssertEqual(backend.runs[0].submits, ["Open Notes"])
+        XCTAssertEqual(backend.keyReads, 0)
+        XCTAssertFalse(backend.permissionCalls.contains { $0.0 == .microphone })
     }
 
     /// Changing provider, port, or model name invalidates the check, drops the detected coordinate unit,

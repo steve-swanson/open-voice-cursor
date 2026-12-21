@@ -73,11 +73,14 @@ struct Ledger {
 
     /// For the model: the words so far and the latest steps. Short on purpose; the new picture says the rest.
     var summary: String {
+        "Instruction: " + instructions.suffix(6).joined(separator: "\nThen: ") + "\n" + actionSummary
+    }
+
+    var actionSummary: String {
         func list(_ states: [ActionRecord.State]) -> String {
             let found = actions.filter { states.contains($0.state) }.suffix(20).map { "#\($0.id) \($0.name)\($0.state == .partial ? " (partly)" : "")" }
             return found.isEmpty ? "nothing" : found.joined(separator: ", ")
         }
-        return "Instruction: " + instructions.suffix(6).joined(separator: "\nThen: ")
-            + "\nSent to the Mac: " + list([.sent, .partial, .verified]) + ". Not done: " + list([.queued, .refused, .cancelled]) + "."
+        return "Sent to the Mac: " + list([.sent, .partial, .verified]) + ". Not done: " + list([.queued, .refused, .cancelled]) + "."
     }
 }

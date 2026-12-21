@@ -7,11 +7,11 @@ struct HUDState: Equatable {
         case ready, listening, planning, checking
         /// The user took over with the mouse or Esc. Stays here until the user resumes or gives a new task.
         case paused
-        case blocked, stopped, failed, done
+        case blocked, stopped, failed, targetUnavailable, done
         /// The model called the task done, but nothing ran for it.
         case noAction
         /// Input was sent, but nothing shows whether it worked.
-        case unverified
+        case unverified, unverifiedTransition
         /// The model needs an answer before it goes on.
         case asking
         /// The model ended the task with a reply, such as a summary. `detail` holds it.
@@ -43,9 +43,10 @@ struct HUDState: Equatable {
         case .blocked: return "Blocked · Re-looking"
         case .stopped: return "Stopped"
         case .failed: return "Failed"
+        case .targetUnavailable: return "Not Completed"
         case .done: return "Done"
         case .noAction: return "No Action Taken"
-        case .unverified: return "Sent · Not Verified"
+        case .unverified, .unverifiedTransition: return "Sent · Not Verified"
         case .asking: return "Question for You"
         case .answered: return "Answer"
         }
@@ -89,25 +90,29 @@ struct HUDState: Equatable {
         case .waitEnded:
             set(.planning)
         case .stopped:
+            let detail = event.reason?.text == event.note ? event.reason?.userText : event.note ?? event.reason?.userText
             switch event.reason {
             case .superseded?: return
-            case .listeningLost?: set(.failed, Rejection.listeningLost.userText)
-            case let reason? where reason.isPause: set(.paused, reason.userText)
-            case let reason?: set(.stopped, reason.userText)
-            case nil: set(.stopped, event.note)
+            case .listeningLost?:
+                let reason = Rejection.listeningLost
+                let suffix = event.note.flatMap { $0.hasPrefix(reason.text) ? String($0.dropFirst(reason.text.count)) : nil }
+                set(.failed, reason.userText + (suffix ?? ""))
+            case let reason? where reason.isPause: set(.paused, detail)
+            default: set(.stopped, detail)
             }
         case .finished:
             set(.done, event.note)
         case .finishedWithoutAction:
             set(.noAction, event.note)
         case .finishedUnverified:
-            set(.unverified, event.note)
+            set(event.reason == .windowChanged ? .unverifiedTransition : .unverified, event.note)
         case .asked:
             set(.asking, event.note)
         case .answered:
             set(.answered, event.note)
             anchor = event.point
         case .failed:
+            if event.reason == .targetUnavailable { return set(.targetUnavailable, event.note ?? event.reason?.userText) }
             // The note of a failed request names its kind, such as a refused key. It is fixed text, never the server's.
             let kind = event.reason == .modelFailed || event.reason == .stuck ? event.note : nil
             set(.failed, kind ?? event.reason?.userText ?? event.note)
@@ -120,7 +125,7 @@ struct HUDState: Equatable {
         // An open task keeps saying what it does, and can be stopped. The microphone button shows who listens.
         guard !isActive || phase == .listening else { return }
         // What the user has to read or answer stays; Talk shows on its own button.
-        guard ![.paused, .asking, .unverified, .noAction, .answered].contains(phase) else { return }
+        guard ![.paused, .asking, .unverified, .unverifiedTransition, .noAction, .answered, .targetUnavailable].contains(phase) else { return }
         if listening {
             guard phase != .listening else { return }
             let card = Self.keptCards.contains(phase) ? Card(phase: phase, detail: detail) : nil
@@ -185,6 +190,7 @@ extension Rejection {
         case .noInstruction: return "Open Voice Cursor has no complete instruction, so nothing was done. Say or type it again."
         case .cancelledByUser: return "You asked to stop. Steps already done are kept."
         case .stuck: return "The model could not go on."
+        case .targetUnavailable: return text
         case .takeoverEscape: return "You pressed Esc."
         case .takeoverKey: return "You typed in another app."
         case .takeoverClick: return "You clicked the mouse."

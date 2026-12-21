@@ -89,9 +89,9 @@ public protocol LiveFrameSource: AnyObject, Sendable {
 }
 
 extension LiveFrameSource {
-    /// The newest frame once the screen is known up to `time`. Returns nil only when cancelled or no frame ever came.
+    /// The newest frame once the screen is known up to `time`. With `requireFresh`, a timed-out stale frame is rejected.
     /// A click whose result is already on the screen does not wait for `time`: one check later, if the picture still holds.
-    func settled(at time: Double, after click: ClickResult? = nil, timeout: Double = 600) async -> LiveFrame? {
+    func settled(at time: Double, after click: ClickResult? = nil, timeout: Double = 600, requireFresh: Bool = false) async -> LiveFrame? {
         var result: LiveFrame?
         while checkedAt < time, nowMs() < time + timeout {
             // Read in this order, so the picture is never older than the check that is said to confirm it.
@@ -102,7 +102,9 @@ extension LiveFrameSource {
             }
             do { try await Task.sleep(nanoseconds: 5_000_000) } catch { return nil }
         }
-        return latest
+        let checked = checkedAt
+        guard let frame = latest, !requireFresh || max(checked, frame.capturedAt) >= time else { return nil }
+        return frame
     }
 
     /// The newest frame once nothing has moved for `quiet` ms, at most `timeout`. For a switch to another app: its window may fly

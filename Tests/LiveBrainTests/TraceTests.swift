@@ -36,6 +36,46 @@ import SkySteerCore
 
     // MARK: Written by the brain
 
+    func testContinuousVoiceTraceKeepsOnlyStageTimeAndFixedFailure() throws {
+        let log = try LiveRunLog(folder: folder)
+        let scoped = log.scoped(["task": 42, "request": 5, "offset": 18, "sequence": 50,
+                                 "transcript": "Fixture private words", "payload": "Fixture data"])
+        scoped.write("continuous_voice", ["stage": "commitAcknowledged", "failure": "commitStalled"])
+        scoped.write("continuous_voice", ["stage": "ended", "failure": "commitStalled"])
+        scoped.write("continuous_voice", ["stage": "ended", "failure": "Fixture private error"])
+        let lines = try String(contentsOfFile: log.path, encoding: .utf8).split(separator: "\n")
+        let rows = try lines.map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+        XCTAssertEqual(rows.compactMap { $0["stage"] as? String }, ["commitAcknowledged", "ended", "ended"])
+        XCTAssertEqual(rows.compactMap { $0["failure"] as? String }, ["commitStalled", "other"])
+        XCTAssertEqual(rows.map { Set($0.keys) }, [
+            ["event", "brain", "t_ms", "stage"],
+            ["event", "brain", "t_ms", "stage", "failure"],
+            ["event", "brain", "t_ms", "stage", "failure"],
+        ])
+    }
+
+    func testPreparationTraceAcceptsOnlyFixedReuseAndMissFields() throws {
+        let log = try LiveRunLog(folder: folder)
+        let scoped = log.scoped(["task": 42, "request": 5, "offset": 18, "frame_ms": 341, "text_length": 30,
+                                 "transcript": "Fixture private words", "screen": "Fixture image data"])
+        scoped.planPreparation(miss: nil)
+        scoped.planPreparation(miss: .sceneMismatch)
+        scoped.write("plan_preparation_missed", ["reason": "Fixture private reason"])
+        scoped.write("plan_preparation_reused", ["reason": "scene_mismatch"])
+        let lines = try String(contentsOfFile: log.path, encoding: .utf8).split(separator: "\n")
+        let rows = try lines.map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+        XCTAssertEqual(rows.compactMap { $0["event"] as? String }, [
+            "plan_preparation_reused", "plan_preparation_missed", "plan_preparation_missed", "plan_preparation_reused",
+        ])
+        XCTAssertEqual(rows.compactMap { $0["reason"] as? String }, ["scene_mismatch", "other"])
+        XCTAssertEqual(rows.map { Set($0.keys) }, [
+            ["event", "brain", "t_ms"],
+            ["event", "brain", "t_ms", "reason"],
+            ["event", "brain", "t_ms", "reason"],
+            ["event", "brain", "t_ms"],
+        ])
+    }
+
     func testTheLogCountsCommandsOnWhatCouldNotBeRead() async throws {
         let log = try LiveRunLog(folder: folder), events = Collector(), desktop = FakeDesktop()
         desktop.targets = [LiveTarget()]
@@ -267,10 +307,13 @@ import SkySteerCore
         log.write("my secret event")
         log.write("command_refused", ["reason": "secret words", "name": "click", "url": "https://secret", "posts": 2])
         log.write("socket_closed", ["reason": "The secret host went away", "error": "secret", "alive_ms": "secret", "requests": 3])
+        log.write("late_result_checked", ["started_ms": 123, "outcome": "unverified", "reply": "secret", "window_id": 456])
         let text = try String(contentsOfFile: log.path, encoding: .utf8)
         XCTAssertFalse(text.contains("secret"))
         XCTAssertTrue(text.contains(#""reason":"other""#) && text.contains(#""posts":2"#))
         XCTAssertTrue(text.contains(#""event":"socket_closed","reason":"other","requests":3"#))
+        XCTAssertTrue(text.contains(#""event":"late_result_checked","outcome":"unverified","started_ms":123"#))
+        XCTAssertFalse(text.contains("window_id"))
     }
 
     func testAnExportHoldsOnlyTheChosenTask() throws {

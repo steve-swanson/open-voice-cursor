@@ -42,7 +42,7 @@ import XCTest
         await history.reload().value
         XCTAssertEqual(history.tasks.map(TraceText.outcome), ["Previewed", "Failed: rate limited (429)", "End not recorded"])
         XCTAssertEqual(history.tasks.map(TraceText.actions),
-                       ["Previewed 1 step, no real input", "First input after 1.30 s · 2 actions · 1.20 s apart", "No real input recorded"])
+                       ["Previewed 1 step, no real input", "First input 1.30 s into task · 2 actions · 1.20 s apart", "No real input recorded"])
         XCTAssertTrue(TraceText.date(history.tasks[2]).hasPrefix("About "))
         XCTAssertEqual(TraceText.timeline(history.tasks[1]).map { "\(Int($0.ms)) \($0.text)" }, [
             "0 Pressed Send", "92 Your app had the keyboard back", "100 Request 1 sent", "1260 Request 1: first output after 1.16 s",

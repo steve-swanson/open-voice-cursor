@@ -13,6 +13,7 @@ public final class LiveGate: @unchecked Sendable {
     /// The newest words that were taken to be acted on, from the moment they are taken, so before the main thread hears
     /// of them, until their task ends. Nil when there is nothing a takeover could interrupt.
     private var accepted: Int?
+    private var incremental: IncrementalSession?
     private var releaseDrag: (@Sendable () throws -> Void)?
 
     public init() {}
@@ -28,7 +29,7 @@ public final class LiveGate: @unchecked Sendable {
     /// Takes the words of `ticket`. False when anything newer has happened, or the session is over.
     func accept(_ ticket: Int) -> Bool {
         lock.withLock {
-            guard epoch == ticket, !closed else { return false }
+            guard epoch == ticket, !closed, incremental == nil else { return false }
             accepted = ticket
             return true
         }
@@ -59,7 +60,38 @@ public final class LiveGate: @unchecked Sendable {
     /// other input counts only against work, since the user may well click around while dictating. Nil when it
     /// interrupts nothing.
     public func takeOver(escape: Bool) -> Int? {
-        lock.withLock { accepted != nil || (escape && speaking) ? step(held: false, stop: true) : nil }
+        lock.withLock { accepted != nil || (escape && (speaking || incremental != nil)) ? step(held: false, stop: true) : nil }
+    }
+
+    /// Registers an opt-in stream before classification starts. A callback cannot register against a newer ticket.
+    func beginIncremental(from ticket: Int) -> IncrementalSession? {
+        lock.withLock {
+            guard epoch == ticket, !closed, !speaking, accepted == nil, incremental == nil else { return nil }
+            lastDiscard = step(held: false, stop: false)
+            let session = IncrementalSession()
+            incremental = session
+            return session
+        }
+    }
+
+    package func isCurrent(_ session: IncrementalSession) -> Bool {
+        lock.withLock { incremental == session }
+    }
+
+    /// Changes the input ticket at a task boundary or correction, keeping the stream registered.
+    func advanceIncremental(_ session: IncrementalSession, accept: Bool) -> Int? {
+        lock.withLock {
+            guard incremental == session else { return nil }
+            let next = step(held: false, stop: false)
+            (incremental, accepted) = (session, accept ? next : nil)
+            return next
+        }
+    }
+
+    /// Revokes immediately on a bridge thread. Deliver the returned ticket to stopTask on MainActor.
+    @discardableResult
+    package func revokeIncremental(_ session: IncrementalSession) -> Int? {
+        lock.withLock { incremental == session ? step(held: false, stop: true) : nil }
     }
 
     /// Stops because the words of `ticket` were lost, unless a stop or newer input has already replaced them.
@@ -128,6 +160,10 @@ public final class LiveGate: @unchecked Sendable {
     private func step(held: Bool, stop: Bool) -> Int {
         endDrag()
         epoch += 1
+        if incremental != nil {
+            lastDiscard = epoch
+            incremental = nil
+        }
         if stop { (lastStop, accepted) = (epoch, nil) }
         speaking = held
         return epoch
@@ -274,6 +310,7 @@ struct StepContext {
     let windows: [WindowStamp]
     /// The app in front and what had the keyboard when the model looked.
     var front: Int32?, focus: ElementRef?
+    var recoveryApp: Int32? = nil
 }
 
 @MainActor final class Executor {
@@ -284,8 +321,11 @@ struct StepContext {
     /// Throws when the user stopped, took over, or a newer instruction arrived.
     var checkUser: () throws -> Void = {}
     var onGuard: (Double) -> Void = { _ in }
+    var onFirstPost: ((Double) -> Void)?
     /// Real input the latest command sent, also when it was refused halfway.
     private(set) var posted: (first: Double, count: Int)?
+    private(set) var lastPostAt: Double?
+    private(set) var inputWindow: WindowStamp?
     /// The newest picture from before the latest command, when that is a left click.
     private(set) var beforeClick: LiveFrame?
     /// Accessibility could not say what is at the target of the latest command, or what has the keyboard. It runs all the same.
@@ -320,6 +360,7 @@ struct StepContext {
 
     func perform(_ step: Step, _ context: StepContext) async -> Outcome {
         (posted, beforeClick, evidence, unreadable) = (nil, nil, .none, false)
+        (lastPostAt, inputWindow) = (nil, nil)
         do { return try await run(step, context) } catch let refusal as Refusal {
             return .refused(code: refusal.code, message: refusal.message, reason: refusal.reason, changed: refusal.changed)
         } catch let rejection as Rejection {
@@ -359,6 +400,7 @@ struct StepContext {
         var changed: Double?
         if step.command.isPointer, !holding { changed = try guardPoint(step, context) }
         try await waitForFocus(step, turn: context.turn)
+        if let pid = context.recoveryApp { try checkRecoveryApp(pid, display: frame.geometry.display) }
         let inspected = try inspect(step, points, turn: context.turn)
         let target = inspected.targets.first ?? LiveTarget()
         let fronts = inspected.fronts
@@ -374,6 +416,18 @@ struct StepContext {
                               reason: .windowChanged)
             }
         }
+        if let pid = context.recoveryApp, step.command.sendsInput {
+            guard desktop.frontApp()?.pid == pid else { throw Rejection.focusChanged }
+            // Require a readable target for the first post after a refusal. The fresh image and the normal
+            // guards still decide whether that target matches the new plan.
+            if !points.isEmpty || step.command.usesKeyboard {
+                guard inspected.targets.count == max(1, points.count),
+                      inspected.targets.allSatisfy({ $0.isKnown && $0.pid == pid && $0.isPassword != true }),
+                      inspected.fronts.allSatisfy({ $0.top?.pid == pid && $0.front?.pid == pid })
+                else { throw Rejection.unknownTarget }
+            }
+            if step.command.usesKeyboard, target.element != context.focus { throw Rejection.focusChanged }
+        }
         let started = nowMs(), latest = frames.latest, windows = step.command.usesKeyboard ? desktop.windows() : []
         let front = desktop.frontApp()?.pid
         // What had the keyboard before a click, so typing can tell whether the click moved it.
@@ -384,6 +438,11 @@ struct StepContext {
            let field = desktop.text(of: element) {
             typed = .typed(text, in: element, before: Self.occurrences(of: text, in: field))
         }
+        if let app = inspected.app, app == front {
+            let window = step.command.usesKeyboard ? WindowList.frontWindow(on: frame.geometry.display, in: windows)
+                : inspected.fronts.first?.top
+            if window?.pid == app { inputWindow = window }
+        }
         try await inject(step.command, points, target: target, seen: expected(context).frame, run: context.run)
         if case .wait = step.command {} else { earlyWakes = 0 }
         if let typed { evidence = typed }
@@ -392,6 +451,7 @@ struct StepContext {
         case .click(_, _, let kind):
             if kind == .left, target.isTextInput { evidence = .focusing }
             lastClick = Click(turn: context.turn, target: target, pid: inspected.app, focusBefore: before)
+            recoveringClickFocus = false
         case .wait, .scroll, .move: break
         // Tab, Return and most shortcuts move the keyboard on purpose; the clicked field no longer says where text goes.
         case .key(let chord): if !LiveKeys.keepsFocus(chord) { lastClick = nil }
@@ -399,6 +459,7 @@ struct StepContext {
         case .openApp: (lastClick, evidence) = (nil, .confirmed) // it returns only once the app is in front
         default: lastClick = nil
         }
+        if lastClick == nil || step.command.usesKeyboard { recoveringClickFocus = false }
         return .executed(startedAt: started, finishedAt: nowMs(), changed: changed)
     }
 
@@ -411,8 +472,42 @@ struct StepContext {
     /// The last click that ran, so typing that follows can be checked against the field it focused.
     private var lastClick: Click?
 
+    @discardableResult
+    func checkRecoveryApp(_ pid: Int32, display: CGRect) throws -> LiveTarget {
+        guard desktop.display() == display else { throw Rejection.displayChanged }
+        guard let front = desktop.frontApp(), front.pid == pid else { throw Rejection.focusChanged }
+        if LiveHardLines.isBlocked(bundleID: front.bundleID) { throw Rejection.blockedApp }
+        if desktop.ownsKeyboard { throw Rejection.ownWindow }
+        let focus = desktop.focus()
+        if desktop.secureInput || focus.isPassword == true { throw Rejection.secureField }
+        if let owner = focus.pid, owner != pid { throw Rejection.focusChanged }
+        return focus
+    }
+
+    /// A refusal is recoverable only before this command posts anything and within the app it saw.
+    func recoveryApp(for step: Step, _ context: StepContext, code: String) -> Int32? {
+        guard posted == nil, !gate.isHolding, let pid = context.front,
+              (try? checkRecoveryApp(pid, display: context.frame.geometry.display)) != nil else { return nil }
+        if step.command.usesKeyboard {
+            guard ["stale", "window_changed", "focus_changed"].contains(code),
+                  desktop.focus().isKnown, lastClick?.pid.map({ $0 == pid }) != false else { return nil }
+            if lastClick?.turn == context.turn { recoveringClickFocus = true }
+            return pid
+        }
+        guard code == "stale" || code == "window_changed", step.command.isPointer, !step.coordinates.isEmpty else { return nil }
+        let plannedWindows = context.windows.filter { !$0.isOwn }, windows = desktop.windows()
+        for (x, y) in step.coordinates {
+            guard let point = context.frame.geometry.point(x, y) else { return nil }
+            let seen = WindowList.hit(at: point, in: plannedWindows), current = WindowList.hit(at: point, in: windows)
+            guard [seen, current].allSatisfy({ $0.top?.pid == pid && $0.front?.pid == pid && $0.top?.isOwn == false }) else { return nil }
+            let target = desktop.target(at: point)
+            guard target.isKnown, target.pid == pid, target.isPassword != true else { return nil }
+        }
+        return pid
+    }
+
     /// A new task starts from whatever the user focused in the meantime.
-    func forgetClick() { (lastClick, earlyWakes, keyboard, heldBack) = (nil, 0, nil, 0) }
+    func forgetClick() { (lastClick, earlyWakes, keyboard, heldBack, recoveringClickFocus) = (nil, 0, nil, 0, false) }
 
     /// Where keys of one reply are meant to go: what the model saw, then what the reply's own commands made of it.
     /// Nil for what one of those commands may rightly have changed.
@@ -523,12 +618,18 @@ struct StepContext {
             return last.turn == turn || edits
                 ? "keyboard focus is not on the field that was clicked; look at the new image and click the field again" : nil
         }
+        if recoveringClickFocus, edits {
+            return "the click did not verify the destination for text; select the intended field on the new image"
+        }
         // A button or icon may open a field. In the same turn that counts only if the click visibly moved the
         // keyboard into a text field; in a later turn the model has seen the screen since the click.
         guard edits, last.turn == turn else { return nil }
         if focus.isTextInput || !types, focus.element != last.focusBefore { return nil }
         return "the click did not put the keyboard in a text field; look at the new image before typing"
     }
+
+    // A fresh planning turn must not erase the requirement to see where a just-posted click moved focus.
+    private var recoveringClickFocus = false
 
     /// Apps move keyboard focus a moment after the click is posted, so typing in the same turn waits briefly for it.
     private func waitForFocus(_ step: Step, turn: Int) async throws {
@@ -677,7 +778,7 @@ struct StepContext {
                 }
             }
             unreadable = !targets.allSatisfy(\.isKnown)
-            if case .scroll = step.command { return Inspection(fronts: fronts) }
+            if case .scroll = step.command { return Inspection(targets: targets, fronts: fronts) }
             return Inspection(targets: targets, fronts: fronts, app: Self.app(at: fronts[0], target: targets[0]))
         case .type, .key:
             if case .key(let chord) = step.command, LiveHardLines.isBlocked(chord) {
@@ -773,7 +874,14 @@ struct StepContext {
     }
 
     private func notePost() {
-        posted = (posted?.first ?? nowMs(), (posted?.count ?? 0) + 1)
+        let at = nowMs()
+        lastPostAt = at
+        if let posted {
+            self.posted = (posted.first, posted.count + 1)
+        } else {
+            posted = (at, 1)
+            onFirstPost?(at)
+        }
     }
 
     /// True when the last wait ended because the screen changed. Whatever the model planned after it assumed the

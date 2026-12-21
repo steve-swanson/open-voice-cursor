@@ -6,11 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Live Talk shows why a target could not be found, accepts a spoken clarification, and keeps listening after a double-click or Finder Open shortcut brings up a safe window with an unverified result. The capsule keeps the outcome visible alongside microphone notices. Fresh instructions can run after the previous plan and its pending follow-ons are dropped.
+- Live Talk gives delayed results a short window to appear, with up to two read-only checks before showing **Not Verified**. Queued instructions stay in order when the result is confirmed.
+- Live Talk can recover from a changed target, window, or focus in the same app by replanning from a fresh screen. Earlier input stays recorded and later confirmed instructions keep their order.
+- Minimal delay can keep listening after an idle fragment expires. The capsule shows when it is waiting for the existing transcript item to close and asks you to repeat speech from that item. A later instruction must be independently confirmed.
+- Minimal delay recognizes sustained soft audio and can check for an independent instruction after a reconciled speech break. Live Talk distinguishes microphone activity without words from unresolved instructions. A capture or transport stall stops the active task and clears queued speech.
+
 ### Changed
 
 - The app is now called Open Voice Cursor and the repository is `voice-cursor/open-voice-cursor`. It was developed as SkySteer; the bundle ID, executable name, Swift modules and the `~/Library/Logs/SkySteer` folder keep the old name, so existing permissions, saved keys and logs carry over.
 
 ### Added
+
+- OpenAI **Hands-Free Speech** adds experimental **GPT-Live 1.2 without Decisions**, **GPT-Live 1.2 with Decisions**, and **GPT-Live Transcribe (Minimal delay)**. Each complete instruction can reach the planner as you keep speaking. Minimal delay can return partial text sooner with lower transcription accuracy. GPT-Transcribe stays the default. Esc, Stop, typing a new task, and ending the session drop the pending Live speech.
+- Added **Prepare Plans Early** as a separate, off-by-default choice for all three GPT-Live modes. During Talk it can send partial transcripts and extra screen images to OpenAI before confirmation, with possible extra charges. Input still requires a confirmed instruction and passes the normal safety checks.
 
 - Experimental **Local model** provider in **Connect a Model** alongside OpenAI: connects to a user-run OpenAI-compatible Chat Completions server fixed to `http://127.0.0.1:<port>/v1/chat/completions` (default port `8080`, 300 s timeout, no API key or `Authorization` header, `temperature: 0`, and `max_tokens` cap). **Check Model** automatically detects whether the local model answers in image pixels or 0–1000 normalized coordinates in a single request (using a marker positioned so both readings cannot overlap, skipping prose and `<think>` text the same way a task turn does, and cancelling an in-flight check when another check starts or settings change), with no user-facing Coordinates picker. Local mode never reads an OpenAI key or opens an OpenAI connection, keeps voice off (typing only), skips warm-up and `TierMemory`, sends only the current screenshot, executes one buffered command per turn from the local subset (`click`, `key`, `type`, `wait`, `done`, `finish`, `ask_user`, `cancel_current_task`), and limits tasks to 40 turns. Settings persist under `provider`, `localPort`, and `localModel`; the detected coordinate unit is stored under `localCoordinates` only for the verified model and cleared whenever provider, port, or model changes.
 - `LiveBrain` captures the main display with ScreenCaptureKit, sends task requests and connection warm-ups to OpenAI, checks targets on screen before acting, and keeps a local task history.

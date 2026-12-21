@@ -109,6 +109,10 @@ public enum WindowList {
         windows.first { $0.bounds.contains(point) }
     }
 
+    static func frontWindow(on display: CGRect, in windows: [WindowStamp]) -> WindowStamp? {
+        windows.first { !$0.isOwn && $0.layer == 0 && $0.bounds.intersects(display) }
+    }
+
     /// What is at a point: the frontmost window of any kind, and the normal window, which an overlay may cover.
     struct Hit: Equatable { let front: WindowStamp?, top: WindowStamp? }
 

@@ -248,16 +248,21 @@ final class ScriptedSocket: TranscriptionSocket, @unchecked Sendable {
     private let stream: AsyncThrowingStream<String, Error>
     private let input: AsyncThrowingStream<String, Error>.Continuation
     private let lock = NSLock()
-    private var types: [String] = [], isClosed = false
+    private var packets: [String] = [], isClosed = false
     init() { (stream, input) = AsyncThrowingStream<String, Error>.makeStream() }
     /// The type of every client event sent, in order.
-    var sentTypes: [String] { lock.withLock { types } }
+    var sentTypes: [String] {
+        sentPackets.map {
+            let object = (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any]
+            return object?["type"] as? String ?? ""
+        }
+    }
+    var sentPackets: [String] { lock.withLock { packets } }
     var closed: Bool { lock.withLock { isClosed } }
     func push(_ text: String) { input.yield(text) }
     func drop() { input.finish(throwing: URLError(.networkConnectionLost)) }
     func send(_ text: String) async throws {
-        let type = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])?["type"] as? String
-        lock.withLock { types.append(type ?? "") }
+        lock.withLock { packets.append(text) }
     }
     func receive() async throws -> String {
         for try await text in stream { return text }
@@ -334,7 +339,8 @@ final class StillScreen: LiveFrameSource, @unchecked Sendable {
 }
 
 @MainActor final class PlainDesktop: LiveDesktop {
-    private let field = ElementRef(pid: 42, role: "AXTextField", object: NSObject())
+    private var field = ElementRef(pid: 42, role: "AXTextField", object: NSObject())
+    func replaceFocus() { field = ElementRef(pid: 42, role: "AXTextField", object: NSObject()) }
     func target(at point: CGPoint) -> LiveTarget { LiveTarget(isPassword: false, pid: 42, element: field) }
     func focus() -> LiveTarget { LiveTarget(isPassword: false, pid: 42, element: field) }
     func focusedElement() -> ElementRef? { field }

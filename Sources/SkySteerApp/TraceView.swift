@@ -154,7 +154,7 @@ enum TraceText {
             return task.previewCount > 0 && !unconfirmed ? "Previewed \(task.previewCount) step\(task.previewCount == 1 ? "" : "s"), no real input"
                 : task.isOlderLog || unconfirmed ? "No real input recorded" : "No real input"
         }
-        var parts = ["First input after \(seconds(first))", "\(task.actionMs.count) action\(task.actionMs.count == 1 ? "" : "s")"]
+        var parts = ["First input \(seconds(first)) into task", "\(task.actionMs.count) action\(task.actionMs.count == 1 ? "" : "s")"]
         if let gap = task.medianGapMs { parts.append("\(seconds(gap)) apart") }
         return parts.joined(separator: " · ")
     }

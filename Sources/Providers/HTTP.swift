@@ -21,14 +21,20 @@ public protocol HTTPTransport: Sendable {
 /// (and its key) can never be forwarded to another origin.
 public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
     private let session: URLSession
+    private let retryConnectionLost: Bool
 
     /// One process-wide transport, so checking the model again reuses its open TLS / HTTP/2 connection.
     public static let shared = URLSessionTransport()
     /// Long-timeout transport for local model servers that may take time to load weights.
     public static let local = URLSessionTransport(timeout: 300, direct: true)
 
-    public init(timeout: TimeInterval = 60, direct: Bool = false) {
+    public convenience init(timeout: TimeInterval = 60, direct: Bool = false) {
+        self.init(timeout: timeout, direct: direct, retryConnectionLost: true)
+    }
+
+    package init(timeout: TimeInterval = 60, direct: Bool = false, retryConnectionLost: Bool) {
         session = Self.ephemeralSession(timeout: timeout, direct: direct)
+        self.retryConnectionLost = retryConnectionLost
     }
 
     /// Ephemeral session with no cache, no cookies, no credential store, and every redirect refused.
@@ -56,7 +62,7 @@ public final class URLSessionTransport: HTTPTransport, @unchecked Sendable {
         let bytes: URLSession.AsyncBytes, response: URLResponse
         do {
             (bytes, response) = try await session.bytes(for: request)
-        } catch let error as URLError where error.code == .networkConnectionLost {
+        } catch let error as URLError where retryConnectionLost && error.code == .networkConnectionLost {
             // A pooled connection can die unnoticed while idle. Nothing was answered, so one retry is safe.
             (bytes, response) = try await session.bytes(for: request)
         }

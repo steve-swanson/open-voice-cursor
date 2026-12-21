@@ -117,9 +117,9 @@ import SkySteerCore
     /// held, and nothing the service hears after counts.
     func testTurningHandsFreeOffInTheMiddleOfASentenceDeliversWhatWasSaid() async throws {
         let socket = ScriptedSocket()
-        let run = LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil) { target, _, status in
+        let run = LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil, makeVoice: { target, _, status in
             VoiceInput(target: target, audio: SilentMicrophone(), connect: { socket }, onStatus: status)
-        }
+        })
         model.script = [["wait 3000", "click 100 60"], ["click 20 20"], ["done"]]
         try await run.startVoice(apiKey: "k") { _ in }
         socket.push(#"{"type":"session.updated"}"#)
@@ -169,13 +169,13 @@ import SkySteerCore
         var options = VoiceOptions()
         options.finalTimeout = finalTimeout
         var made = 0
-        let run = LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil) { [options] target, _, status in
+        let run = LiveBrainRun(brain: brain, bridge: bridge, screen: LiveScreen(onFailure: {}), takeover: nil, makeVoice: { [options] target, _, status in
             made += 1
             let first = made == 1
             let input = VoiceInput(target: target, options: options, audio: SilentMicrophone(),
                                    connect: first ? { socket } : next, onStatus: status)
             return first ? inputs.add(input) : input
-        }
+        })
         try await run.startVoice(apiKey: "k") { _ in }
         socket.push(Say.updated)
         socket.push(Say.started("i1"))

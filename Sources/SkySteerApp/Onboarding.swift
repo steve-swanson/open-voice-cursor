@@ -6,12 +6,14 @@ import SwiftUI
 /// First screen and Settings in one, read from top to bottom: allow, connect, choose, start. A finished step
 /// folds to one line. Nothing is requested until the user chooses it.
 struct ConnectView: View {
-    private enum Step { case access, openAI }
+    enum Step { case access, openAI }
 
     @ObservedObject var model: AppModel
     let start: () -> Void
     /// What the user has opened or folded by hand, until the step itself moves on.
-    @State private var unfolded: [Step: Bool] = [:]
+    @State var unfolded: [Step: Bool] = [:]
+    @State var choosingTalkKey = false
+    @State var choosingHandsFreeSpeech = false
     /// Other was chosen, so the model field shows even while it still holds an offered model.
     @State private var typingModel = false
     @FocusState private var keyFocused: Bool
@@ -24,12 +26,14 @@ struct ConnectView: View {
                 VStack(spacing: Theme.large) {
                     accessCard
                     openAICard
-                    PreferencesCard(model: model)
+                    PreferencesCard(model: model, choosing: $choosingTalkKey,
+                                    choosingHandsFreeSpeech: $choosingHandsFreeSpeech)
                 }
                 .padding(.horizontal, Theme.edge)
                 .padding(.bottom, Theme.wide)
             }
             .scrollBounceBehavior(.basedOnSize)
+            .frame(maxHeight: showsSpeechWarning ? 430 : 500)
             .fixedSize(horizontal: false, vertical: true)
             footer
         }
@@ -178,7 +182,8 @@ struct ConnectView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(maxWidth: CGFloat(model.draft.efforts.count) * 64, alignment: .leading)
+            .controlSize(.small)
+            .frame(maxWidth: CGFloat(model.draft.efforts.count) * 54, alignment: .leading)
             .disabled(!model.canChangeEffort)
             .help("Reasoning effort for tasks. Higher is slower and more careful. Changing it ends a session.")
             Spacer(minLength: 0)
@@ -258,12 +263,20 @@ struct ConnectView: View {
 
     // MARK: Start
 
+    private var showsSpeechWarning: Bool {
+        model.handsFreeSpeechMode?.isContinuous == true && !choosingHandsFreeSpeech && !model.hasLive
+    }
+
     /// What the user agrees to stands right above the button that starts it, in every state of setup.
     private var footer: some View {
         VStack(alignment: .leading, spacing: Theme.large) {
             Text(footerDisclosure)
                 .font(Theme.body).foregroundStyle(Theme.textSecondary).lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
+            if showsSpeechWarning, let speech = model.handsFreeSpeechMode {
+                Text(speech.warning).font(Theme.caption).foregroundStyle(Theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if let notice = model.notice {
                 Label(notice, systemImage: "info.circle.fill").font(Theme.body).foregroundStyle(Theme.warning)
                     .fixedSize(horizontal: false, vertical: true)
@@ -293,11 +306,12 @@ struct ConnectView: View {
 
 }
 
-/// The talk key, always in view.
+/// Voice preferences. The talk key stays in view for all providers.
 struct PreferencesCard: View {
     @ObservedObject var model: AppModel
     @StateObject private var keys = HeldKeys()
-    @State var choosing = false
+    @Binding var choosing: Bool
+    @Binding var choosingHandsFreeSpeech: Bool
 
     var body: some View {
         Card {
@@ -314,8 +328,60 @@ struct PreferencesCard: View {
                 .accessibilityHint("Opens the choice of keys.")
             }
             if choosing { choices }
+            if let speechMode = model.handsFreeSpeechMode {
+                Divider().overlay(Theme.border)
+                DisclosureGroup(isExpanded: $choosingHandsFreeSpeech) {
+                    handsFreePicker
+                        .padding(.top, Theme.medium)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Hands-Free Speech").font(Theme.heading)
+                        Text(speechMode.title).font(Theme.caption).foregroundStyle(Theme.textSecondary)
+                        if speechMode.isContinuous && !choosingHandsFreeSpeech {
+                            Text("Talk can act while you’re speaking.")
+                                .font(Theme.caption).foregroundStyle(Theme.textSecondary)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+            }
         }
         .onChange(of: keys.down) { _, key in if choosing, let key { choose(key) } }
+    }
+
+    private var handsFreePicker: some View {
+        VStack(alignment: .leading, spacing: Theme.small) {
+            Text("Standard waits for a finished sentence. GPT-Live sends each complete instruction to the planner as you speak.")
+                .font(Theme.caption).foregroundStyle(Theme.textSecondary)
+            Text(HandsFreeSpeechMode.live.warning)
+                .font(Theme.caption.weight(.semibold))
+            Text("Minimal delay can transcribe sooner with lower accuracy. Decisions can trigger an earlier boundary check in GPT-Live 1.2. Hold-to-talk and the planning model have their own settings.")
+                .font(Theme.caption).foregroundStyle(Theme.textSecondary)
+            Picker("Hands-Free Speech", selection: Binding(
+                get: { model.handsFreeSpeechMode ?? .transcribe },
+                set: { model.setHandsFreeSpeechMode($0) }
+            )) {
+                ForEach(HandsFreeSpeechMode.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .fixedSize()
+            .disabled(!model.canChangeHandsFreeSpeechMode)
+            .accessibilityLabel("Hands-Free Speech")
+            .accessibilityHint("Chooses the OpenAI speech mode for hands-free voice only.")
+            if model.handsFreeSpeechMode?.isContinuous == true {
+                Toggle("Prepare Plans Early", isOn: Binding(get: { model.preparePlansEarly },
+                                                          set: { model.setPreparePlansEarly($0) }))
+                    .disabled(!model.canChangeHandsFreeSpeechMode)
+                Text("During Talk, OpenAI can receive partial words and extra screen images before an instruction is confirmed, even if it never runs. This can add charges. Confirmed actions can happen while you’re still speaking.")
+                    .font(Theme.caption).foregroundStyle(Theme.textSecondary)
+            }
+            if !model.canChangeHandsFreeSpeechMode {
+                Text("End the session to change hands-free speech.")
+                    .font(Theme.caption).foregroundStyle(Theme.textSecondary)
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var choices: some View {

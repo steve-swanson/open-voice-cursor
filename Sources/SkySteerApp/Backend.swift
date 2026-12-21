@@ -59,6 +59,9 @@ enum Permission: String, CaseIterable, Identifiable {
     func continueTask()
     /// Replaces any earlier voice. Throws when it was closed or replaced before the microphone opened.
     func startVoice(apiKey: String, onStatus: @escaping @Sendable (VoiceStatus) -> Void) async throws
+    func startContinuousVoice(apiKey: String, mode: ContinuousVoiceInput.TransportMode, authorize: @escaping @MainActor () async -> Bool,
+                              onStatus: @escaping @MainActor (ContinuousTalkStatus) -> Void) async
+    var inputTicket: Int? { get }
     /// Takes effect before it returns, so a later start is never closed by an earlier stop.
     func stopVoice()
     /// Stops the task and releases capture, input monitoring, audio and network.
@@ -69,11 +72,13 @@ struct LiveRequest {
     let config: ProviderConfig
     let recording: RecordingSwitch
     let talkKey: TalkKeySetting
+    let preparePlansEarly: Bool
     weak var capsule: LiveCapsule?
 
     init(config: ProviderConfig, recording: RecordingSwitch = RecordingSwitch(), talkKey: TalkKeySetting = TalkKeySetting(),
-         capsule: LiveCapsule? = nil) {
+         preparePlansEarly: Bool = false, capsule: LiveCapsule? = nil) {
         (self.config, self.recording, self.talkKey, self.capsule) = (config, recording, talkKey, capsule)
+        self.preparePlansEarly = preparePlansEarly
     }
 }
 
@@ -91,11 +96,66 @@ struct LiveCallbacks {
     }
 }
 
+/// A saved OpenAI speech preference, independent of the planning model and talk key.
+enum HandsFreeSpeechMode: String, CaseIterable {
+    case transcribe = "gpt-transcribe"
+    case live = "gpt-live-1.2"
+    case liveWithDecisions = "gpt-live-1.2-with-decisions"
+    case minimalDelay = "gpt-live-transcribe-minimal"
+
+    var transportMode: ContinuousVoiceInput.TransportMode? {
+        switch self {
+        case .transcribe: nil
+        case .live: .live
+        case .liveWithDecisions: .liveWithDecisions
+        case .minimalDelay: .minimalDelay
+        }
+    }
+
+    var isContinuous: Bool { transportMode != nil }
+    var warning: String {
+        "GPT-Live can take real actions while you’re still speaking. Incorrect actions can’t be recalled. While Talk is on, audio streams continuously to OpenAI. Frequent Responses boundary checks, fast service and optional Decisions can add cost."
+    }
+
+    var title: String {
+        switch self {
+        case .transcribe: return "GPT-Transcribe (Standard)"
+        case .live: return "GPT-Live 1.2 without Decisions"
+        case .liveWithDecisions: return "GPT-Live 1.2 with Decisions"
+        case .minimalDelay: return "GPT-Live Transcribe (Minimal delay)"
+        }
+    }
+}
+
+enum ContinuousTalkStatus: Equatable {
+    enum ListeningIssue: Equatable {
+        case audioWithoutWords, wordsPending
+
+        var message: String {
+            switch self {
+            case .audioWithoutWords:
+                "The microphone is picking up sound but no words are coming through. Try speaking closer to the mic or reducing background noise."
+            case .wordsPending:
+                "Heard words but couldn’t verify a complete instruction. Pause briefly. Press Esc if you need to stop an active task."
+            }
+        }
+    }
+
+    case ready
+    case awaitingSpeechBoundary
+    case notice(String)
+    case listeningIssue(ListeningIssue?)
+    case audioQuiet
+    case ended(String)
+}
+
 /// Everything the app touches outside its own windows. Tests swap in a fake.
 @MainActor protocol Backend: AnyObject {
     var environment: [String: String] { get }
     /// Kept between launches.
     var talkKey: TalkKey { get set }
+    var savedHandsFreeSpeechMode: String? { get set }
+    var preparePlansEarly: Bool { get set }
     /// Whether sessions are recorded for review. Kept between launches, off until the user turns it on.
     var recordsSessions: Bool { get set }
     /// The provider, model, effort, and local settings last chosen in setup. Kept between launches; keys never go here.
@@ -144,9 +204,19 @@ enum WarmUp {
         set { UserDefaults.standard.set(newValue.rawValue, forKey: "talkKey") }
     }
 
+    var savedHandsFreeSpeechMode: String? {
+        get { UserDefaults.standard.string(forKey: "handsFreeSpeechMode") }
+        set { UserDefaults.standard.set(newValue, forKey: "handsFreeSpeechMode") }
+    }
+
     var recordsSessions: Bool {
         get { UserDefaults.standard.bool(forKey: "recordSessions") }
         set { UserDefaults.standard.set(newValue, forKey: "recordSessions") }
+    }
+
+    var preparePlansEarly: Bool {
+        get { UserDefaults.standard.bool(forKey: "preparePlansEarly") }
+        set { UserDefaults.standard.set(newValue, forKey: "preparePlansEarly") }
     }
 
     var savedProvider: String? {
@@ -231,6 +301,6 @@ enum WarmUp {
 
     func makeLive(_ request: LiveRequest, callbacks: LiveCallbacks) async throws -> LiveRun {
         try await LiveBrainRun.make(config: request.config, recording: request.recording, talkKey: request.talkKey,
-                                    capsule: request.capsule, callbacks: callbacks)
+                                    preparePlansEarly: request.preparePlansEarly, capsule: request.capsule, callbacks: callbacks)
     }
 }
