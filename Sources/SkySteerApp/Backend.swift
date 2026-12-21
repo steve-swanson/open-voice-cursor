@@ -128,9 +128,24 @@ enum HandsFreeSpeechMode: String, CaseIterable {
 }
 
 enum ContinuousTalkStatus: Equatable {
+    enum ListeningIssue: Equatable {
+        case audioWithoutWords, wordsPending
+
+        var message: String {
+            switch self {
+            case .audioWithoutWords:
+                "The microphone is picking up sound but no words are coming through. Try speaking closer to the mic or reducing background noise."
+            case .wordsPending:
+                "Heard words but couldn’t verify a complete instruction. Pause briefly. Press Esc if you need to stop an active task."
+            }
+        }
+    }
+
     case ready
     case awaitingSpeechBoundary
     case notice(String)
+    case listeningIssue(ListeningIssue?)
+    case audioQuiet
     case ended(String)
 }
 

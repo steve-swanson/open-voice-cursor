@@ -374,6 +374,12 @@ public struct Sent: Sendable {
         onIncrementalTiming?(IncrementalTiming(stage: stage, sequence: sequence, at: at))
     }
 
+    package func logContinuousVoice(_ stage: ContinuousVoiceInput.Progress, failure: ContinuousVoiceInput.Failure? = nil) {
+        var fields = ["stage": stage.rawValue]
+        if let failure { fields["failure"] = failure.rawValue }
+        log?.write("continuous_voice", fields)
+    }
+
     private func startNextIncremental() -> Bool {
         guard let stream = incremental else { return false }
         guard let word = stream.queued.first,

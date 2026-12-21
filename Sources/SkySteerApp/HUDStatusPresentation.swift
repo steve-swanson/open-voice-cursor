@@ -128,15 +128,18 @@ struct HUDPresentation: Equatable {
             case .asking: outcomeLabel = "Question"
             case .targetUnavailable: outcomeLabel = hud.title
             case .unverifiedTransition: outcomeLabel = "Not Verified"
+            case .planning, .checking, .blocked:
+                if case .issue = speechBoundaryStatus { outcomeLabel = hud.title }
+                else { outcomeLabel = nil }
             default: outcomeLabel = nil
             }
             let outcome = outcomeLabel == nil ? nil : hud.detail
             switch speechBoundaryStatus {
             case .waiting:
-                let notice = "Wait for Still listening, then repeat the full instruction."
-                let detail = [outcome, notice].compactMap { $0 }.joined(separator: " ")
+                let detail = [outcome, speechBoundaryStatus.message].compactMap { $0 }.joined(separator: " ")
                 bubble = .status(label: "Waiting for a speech break", detail: detail, tone: .accent, action: nil)
-            case .resumed(let message):
+            case .resumed, .issue:
+                let message = speechBoundaryStatus.message
                 if let outcomeLabel {
                     let detail = [outcome, message].compactMap { $0 }.joined(separator: " ")
                     bubble = .status(label: outcomeLabel, detail: detail, tone: .warning, action: hud.phase == .asking ? .answer : nil)

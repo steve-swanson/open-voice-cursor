@@ -84,7 +84,7 @@ final class LiveHandsFreeInputTests: XCTestCase {
                 receipts.append("decision-\(source)-\(affirmative)")
                 if let transcriptReceived { XCTAssertGreaterThanOrEqual(at, transcriptReceived) }
             case .delegation: receipts.append("delegation")
-            case .transcriptItemEnded: XCTFail("Live 1.2 must not emit Minimal delay item boundaries")
+            case .transcriptItemEnded, .progress: XCTFail("Live 1.2 must not emit Minimal delay transport events")
             case .rejected(let reason): receipts.append(reason.rawValue)
             }
         }

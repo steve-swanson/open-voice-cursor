@@ -97,6 +97,8 @@ final class FakeSocket: TranscriptionSocket, @unchecked Sendable {
     private var waiters: [CheckedContinuation<String, Error>] = []
     private var sentStorage: [String] = []
     private var closedStorage = false
+    private var blockedSend: CheckedContinuation<Void, Error>?
+    private var blockAudio = false
     private var pingsStorage = 0, pongStorage = Pong.answer
 
     enum Pong { case answer, silence, failure }
@@ -114,13 +116,23 @@ final class FakeSocket: TranscriptionSocket, @unchecked Sendable {
     var closed: Bool { lock.lock(); defer { lock.unlock() }; return closedStorage }
     var sentTypes: [String] { sent.compactMap { (try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])?["type"] as? String } }
     var awaitingMessage: Bool { lock.withLock { !waiters.isEmpty && inbox.isEmpty } }
+    var awaitingAudioSend: Bool { lock.withLock { blockedSend != nil } }
+    func blockAudioSends() { lock.withLock { blockAudio = true } }
 
     func send(_ text: String) async throws {
-        let closed = lock.withLock { () -> Bool in
-            if !closedStorage { sentStorage.append(text) }
-            return closedStorage
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let blocked = lock.withLock {
+                guard !closedStorage else { return false }
+                sentStorage.append(text)
+                guard blockAudio, text.contains("input_audio_buffer.append") else { return false }
+                blockedSend = continuation
+                return true
+            }
+            if !blocked {
+                if closed { continuation.resume(throwing: URLError(.cancelled)) }
+                else { continuation.resume() }
+            }
         }
-        if closed { throw URLError(.cancelled) }
     }
 
     func receive() async throws -> String {
@@ -159,9 +171,12 @@ final class FakeSocket: TranscriptionSocket, @unchecked Sendable {
         lock.lock()
         closedStorage = true
         let pending = waiters
+        let sending = blockedSend
+        blockedSend = nil
         waiters = []
         lock.unlock()
         pending.forEach { $0.resume(throwing: URLError(.cancelled)) }
+        sending?.resume(throwing: URLError(.cancelled))
     }
 }
 

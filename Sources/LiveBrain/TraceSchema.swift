@@ -1,4 +1,5 @@
 import Foundation
+import Providers
 import SkySteerCore
 
 /// Everything a local log line may hold. Writing, reading and exporting all go through here, so a text that is not
@@ -6,6 +7,8 @@ import SkySteerCore
 enum TraceSchema {
     private static let preparationEvents: Set<String> = ["plan_preparation_reused", "plan_preparation_missed"]
     private static let preparationMisses = Set(PlanPreparationDiagnostic.Miss.allCases.map(\.rawValue))
+    private static let voiceStages = Set(ContinuousVoiceInput.Progress.allCases.map(\.rawValue))
+    private static let voiceFailures = Set(ContinuousVoiceInput.Failure.allCases.map(\.rawValue))
     static let events: Set<String> = [
         "task_started", "words_used", "task_ended", "task_stopped", "send_dropped", "done_without_action",
         "text_submitted", "partial_submitted", "speech_hold", "prime_done",
@@ -25,7 +28,7 @@ enum TraceSchema {
         "speech_released",
         // The model wrote finish stuck and was sent back to try another way, with `pushbacks` and the new `effort`.
         "stuck_pushed_back",
-        "incremental_accepted", "incremental_request", "incremental_posted",
+        "incremental_accepted", "incremental_request", "incremental_posted", "continuous_voice",
     ]
 
     /// Moments on the monotonic clock. An export gives them relative to the start of the task.
@@ -79,6 +82,18 @@ enum TraceSchema {
         let preparation = preparationEvents.contains(event)
         var result: [String: TraceValue] = [:]
         for (key, value) in record {
+            if event == "continuous_voice" {
+                switch (key, value) {
+                case ("stage", let stage as String):
+                    result[key] = .word(voiceStages.contains(stage) ? stage : "other")
+                    continue
+                case ("failure", let failure as String) where record["stage"] as? String == "ended":
+                    result[key] = .word(voiceFailures.contains(failure) ? failure : "other")
+                    continue
+                case ("event", _), ("brain", _), ("t_ms", _): break
+                default: continue
+                }
+            }
             if preparation {
                 if key == "reason", event == "plan_preparation_missed", let reason = value as? String {
                     result[key] = .word(preparationMisses.contains(reason) ? reason : "other")

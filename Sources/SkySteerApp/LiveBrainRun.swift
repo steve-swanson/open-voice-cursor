@@ -154,6 +154,7 @@ final class GatedContinuousAudio: AudioSource {
         let onStatus: @MainActor (ContinuousTalkStatus) -> Void
         var input: ContinuousVoiceInput?
         var monitor: Task<Void, Never>?
+        var lastProgress: [ContinuousVoiceInput.Progress: ContinuousClock.Instant] = [:]
     }
     private var continuousTalk: ContinuousTalk?
 
@@ -439,6 +440,7 @@ final class GatedContinuousAudio: AudioSource {
         let instruction: IncrementalInstruction, offsets: Range<Int>
         switch event {
         case .ready:
+            traceVoice(.ready)
             if let input = talk.input, brain.armPlanPreparation(session: talk.session, allowed: mayUseMicrophone) {
                 let session = talk.session
                 input.onPreparationCandidate = { [weak brain] candidate in brain?.offerPlanPreparation(candidate, session: session) }
@@ -446,11 +448,26 @@ final class GatedContinuousAudio: AudioSource {
             }
             return talk.onStatus(.ready)
         case .level(let level): return onContinuousLevel(level)
-        case .metric: return
-        case .idleSpeechExpired: return talk.onStatus(.notice("Did not catch that. Still listening."))
-        case .awaitingSpeechBoundary: return talk.onStatus(.awaitingSpeechBoundary)
+        case .metric(let metric): return traceVoice(metric)
+        case .progress(let stage):
+            traceVoice(stage)
+            switch stage {
+            case .audioWithoutWords: talk.onStatus(.listeningIssue(.audioWithoutWords))
+            case .audioQuiet: talk.onStatus(.audioQuiet)
+            case .wordsPending: talk.onStatus(.listeningIssue(.wordsPending))
+            case .wordsRecognized, .wordsResolved: talk.onStatus(.listeningIssue(nil))
+            default: break
+            }
+            return
+        case .idleSpeechExpired:
+            traceVoice(.speechExpired)
+            return talk.onStatus(.notice("Couldn’t verify that instruction. Still listening for a complete instruction."))
+        case .awaitingSpeechBoundary:
+            traceVoice(.waitingForItem)
+            return talk.onStatus(.awaitingSpeechBoundary)
         case .speechBoundaryReconciled(let repeatSpeech):
-            return talk.onStatus(.notice(repeatSpeech ? "Still listening. Please repeat the instruction." : "Still listening."))
+            return talk.onStatus(.notice(repeatSpeech
+                ? "Still listening. Check what already happened, then give any remaining instruction." : "Still listening."))
         case .append(let words):
             (instruction, offsets) = (.append(words.text), words.startOffset..<words.endOffset)
         case .correction(let words):
@@ -458,14 +475,42 @@ final class GatedContinuousAudio: AudioSource {
         case .cancel:
             return endContinuousVoice(reason: .cancelledByUser, notice: "GPT-Live stopped by voice.")
         case .failed(let failure):
-            return endContinuousVoice(notice: Self.continuousFailure(failure))
+            return endContinuousVoice(notice: Self.continuousFailure(failure), failure: failure)
         }
+        talk.onStatus(.listeningIssue(nil))
         if !brain.receiveIncremental(instruction, session: talk.session, offsets: offsets) {
             endContinuousVoice(notice: "GPT-Live ended. Pending speech was dropped.")
         }
     }
 
+    private func traceVoice(_ stage: ContinuousVoiceInput.Progress) {
+        let now = ContinuousClock.now
+        if let last = continuousTalk?.lastProgress[stage], last.duration(to: now) < .seconds(5) { return }
+        continuousTalk?.lastProgress[stage] = now
+        brain.logContinuousVoice(stage)
+    }
+
+    private func traceVoice(_ metric: ContinuousVoiceInput.Metric) {
+        switch metric {
+        case .delta(_, let hasWords, _):
+            if hasWords { traceVoice(.wordsRecognized) }
+        case .boundaryRequest: traceVoice(.boundaryRequested)
+        case .budgetDeferred: traceVoice(.budgetDeferred)
+        case .committed: traceVoice(.boundaryAccepted)
+        case .boundaryResult(_, _, let outcome, _):
+            switch outcome {
+            case .wait: traceVoice(.boundaryWait)
+            case .held: traceVoice(.boundaryHeld)
+            case .ignore: traceVoice(.boundaryIgnored)
+            case .stale, .superseded: traceVoice(.boundaryStale)
+            case .invalid, .failed: traceVoice(.boundaryFailed)
+            case .append, .correction, .cancel: break
+            }
+        }
+    }
+
     private static func continuousFailure(_ failure: ContinuousVoiceInput.Failure) -> String {
+        let restart = "Check what already happened. When idle, choose Talk and give only the remaining instruction."
         switch failure {
         case .pendingSpeechExpired: return "GPT-Live stopped. The oldest pending words were unclassified for 20 seconds."
         case .speechBoundaryTimeout: return "GPT-Live stopped because it could not verify a speech break. Choose Talk to try again."
@@ -475,22 +520,29 @@ final class GatedContinuousAudio: AudioSource {
         case .handshakeTimeout: return "GPT-Live did not connect in time. Choose Talk to try again."
         case .providerError: return "OpenAI refused or ended GPT-Live. Check access to the selected speech model before trying again."
         case .disconnected: return "GPT-Live lost its connection. Choose Talk to try again."
-        case .invalidPCM, .invalidTranscript: return "GPT-Live stopped after receiving invalid audio or transcript data."
+        case .invalidPCM: return "GPT-Live stopped after receiving invalid microphone audio. Choose Talk to try again."
+        case .invalidTranscript: return "GPT-Live couldn’t reconcile the transcript. " + restart
         case .audioLimit: return "GPT-Live reached its audio buffer limit. Choose Talk to start a fresh stream."
+        case .audioSendStalled: return "GPT-Live stopped sending microphone audio. " + restart
+        case .commitStalled: return "GPT-Live couldn’t confirm the transcript after a speech break. " + restart
+        case .captureStalled: return "The microphone stopped sending audio frames. Check the input device. " + restart
         }
     }
 
-    private func endContinuousVoice(reason: Rejection = .cancelled, notice: String? = nil) {
+    private func endContinuousVoice(reason: Rejection = .cancelled, notice: String? = nil,
+                                    failure: ContinuousVoiceInput.Failure? = nil) {
         guard let talk = continuousTalk else { return }
         continuousTalk = nil
+        let stopTicket = reason == .cancelledByUser ? nil : brain.gate.revokeIncremental(talk.session)
         talk.monitor?.cancel()
         brain.disarmPlanPreparation(session: talk.session)
         if reason == .cancelledByUser {
             brain.receiveIncremental(.cancel, session: talk.session)
-        } else if let ticket = brain.gate.revokeIncremental(talk.session) {
+        } else if let ticket = stopTicket {
             brain.stopTask(reason, advance: false, ticket: ticket)
         }
         talk.input?.abort()
+        brain.logContinuousVoice(.ended, failure: failure)
         bridge.setContinuousArmed(false)
         let earlier = closing, hold = hold
         closing = Task {

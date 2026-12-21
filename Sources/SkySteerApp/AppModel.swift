@@ -13,6 +13,15 @@ import SkySteerCore
     enum SpeechBoundaryStatus: Equatable {
         case waiting
         case resumed(String)
+        case issue(ContinuousTalkStatus.ListeningIssue)
+
+        var message: String {
+            switch self {
+            case .waiting: "Wait for Still listening before giving any remaining instruction."
+            case .resumed(let message): message
+            case .issue(let issue): issue.message
+            }
+        }
     }
 
     @Published private(set) var mode: Mode = .idle
@@ -454,6 +463,14 @@ import SkySteerCore
                     self.hud.voiceWaiting()
                 case .awaitingSpeechBoundary:
                     self.speechBoundaryStatus = .waiting
+                case .listeningIssue(let issue):
+                    if let issue {
+                        if self.speechBoundaryStatus != .waiting { self.speechBoundaryStatus = .issue(issue) }
+                    } else if case .issue = self.speechBoundaryStatus {
+                        self.speechBoundaryStatus = nil
+                    }
+                case .audioQuiet:
+                    if self.speechBoundaryStatus == .issue(.audioWithoutWords) { self.speechBoundaryStatus = nil }
                 case .notice(let message):
                     self.speechBoundaryStatus = .resumed(message)
                     Task { [weak self] in

@@ -15,6 +15,7 @@ package struct LiveHandsFreeInput: Sendable {
         case ready(ContinuousClock.Instant)
         case transcript(sequence: Int, delta: String, at: ContinuousClock.Instant)
         case transcriptItemEnded
+        case progress(ContinuousVoiceInput.Progress)
         case delegation(ContinuousClock.Instant)
         case decision(source: Int, affirmative: Bool, at: ContinuousClock.Instant)
         case rejected(Rejection)

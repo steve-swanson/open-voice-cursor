@@ -9,15 +9,18 @@ struct MinimalDelayTranscription: Sendable {
     let socket: any TranscriptionSocket
 
     func run(stopping: AsyncStream<Void>, handshakeTimeout: Duration,
+             progressTimeout: Duration = .seconds(8),
+             captureTimeout: Duration = .seconds(8),
              level: @escaping @Sendable (Double) async -> Void,
-             receive: @escaping @Sendable (LiveHandsFreeInput.Observation) async -> Void) async throws {
+             receive: @escaping @Sendable (LiveHandsFreeInput.Observation) async -> Void,
+             stalled: @escaping @Sendable (ContinuousVoiceInput.Failure) async -> Void = { _ in }) async throws {
         try await withTaskCancellationHandler {
             defer { socket.close() }
             try await start(timeout: handshakeTimeout)
             try Task.checkCancellation()
             let frames: AsyncStream<Data>
             do { frames = try audio.start() } catch { throw Failure.microphone }
-            let commit = CommitReceipt()
+            let progress = Progress(timeout: progressTimeout, captureTimeout: captureTimeout)
             await receive(.ready(.now))
             try await withThrowingTaskGroup(of: Void.self) { group in
                 defer {
@@ -25,13 +28,26 @@ struct MinimalDelayTranscription: Sendable {
                     group.cancelAll()
                     socket.close()
                 }
-                group.addTask { try await send(frames, commit: commit, level: level) }
-                group.addTask { try await read(commit: commit, receive: receive) }
+                group.addTask { try await send(frames, progress: progress, level: level, receive: receive) }
+                group.addTask { try await read(progress: progress, receive: receive) }
+                group.addTask {
+                    while true {
+                        try await Task.sleep(for: min(.milliseconds(100), progressTimeout, captureTimeout))
+                        if let failure = progress.failure {
+                            throw failure
+                        }
+                    }
+                }
                 group.addTask {
                     for await _ in stopping { break }
                     try Task.checkCancellation()
                 }
-                _ = try await group.next()
+                do { _ = try await group.next() }
+                catch {
+                    // Fence pending speech on the caller before waiting for socket or capture cleanup.
+                    if let failure = error as? Failure { await stalled(failure) }
+                    throw error
+                }
             }
         } onCancel: {
             socket.close()
@@ -91,23 +107,35 @@ struct MinimalDelayTranscription: Sendable {
         else { throw Failure.invalidTranscript }
     }
 
-    private func send(_ frames: AsyncStream<Data>, commit: CommitReceipt,
-                      level: @escaping @Sendable (Double) async -> Void) async throws {
+    private func send(_ frames: AsyncStream<Data>, progress: Progress,
+                      level: @escaping @Sendable (Double) async -> Void,
+                      receive: @escaping @Sendable (LiveHandsFreeInput.Observation) async -> Void) async throws {
         var turn = AudioTurn()
+        var sentAudio = false
         for await frame in frames {
             try Task.checkCancellation()
             guard !frame.isEmpty, frame.count.isMultiple(of: 2), frame.count <= Self.sampleRate * 2 else {
                 throw Failure.invalidPCM
             }
-            try commit.checkDeadline()
+            progress.receivedFrame()
             let rms = AudioLevel.rms(frame)
-            try turn.add(samples: frame.count / 2, level: rms)
+            let samples = frame.count / 2
+            try turn.add(samples: samples, level: rms)
             await level(rms)
             try Task.checkCancellation()
-            try await socket.send(TranscriptionProtocol.append(frame))
-            if turn.canCommit, commit.reserve() {
+            try await write(TranscriptionProtocol.append(frame), progress: progress)
+            if !sentAudio {
+                sentAudio = true
+                await receive(.progress(.audioSent))
+            }
+            if let stage = progress.addAudio(samples: samples, active: rms > AudioTurn.normalQuiet) {
+                await receive(.progress(stage))
+            }
+            if turn.canCommit(recentWords: progress.hasRecentWords),
+               progress.reserveCommit(audible: turn.audibleAtBreak) {
                 try Task.checkCancellation()
-                try await socket.send(TranscriptionProtocol.commit)
+                try await write(TranscriptionProtocol.commit, progress: progress)
+                await receive(.progress(.commitSent))
                 turn = AudioTurn()
             }
         }
@@ -115,49 +143,142 @@ struct MinimalDelayTranscription: Sendable {
         throw Failure.audioEnded
     }
 
+    private func write(_ event: String, progress: Progress) async throws {
+        progress.beginWrite()
+        try await socket.send(event)
+        if let failure = progress.failure { throw failure }
+        progress.finishWrite()
+    }
+
     private struct AudioTurn {
+        static let normalQuiet = 0.01
+        private static let softFloor = 0.004
+        private static let quietDuration = 3 * sampleRate / 4
         private var samples = 0
-        private var quietSamples = 0
-        private var heardSound = false
+        private var normalQuietSamples = 0
+        private var softQuietSamples = 0
+        private var softRun = 0
+        private var softPeak = 0.0
+        private var heardNormal = false
+        private var heardSoft = false
+
+        // Steady low audio can reach the periodic flush. Soft audio counts for feedback
+        // only when a sustained rise was followed by a break.
+        var audibleAtBreak: Bool { heardNormal || (heardSoft && softQuietSamples >= Self.quietDuration) }
 
         mutating func add(samples count: Int, level: Double) throws {
             samples += count
-            // This conservative quiet check only controls transport commits. It never authorizes an action.
-            if level <= 0.01 {
-                quietSamples += count
-            } else {
-                heardSound = true
-                quietSamples = 0
-            }
             guard samples <= 120 * sampleRate else { throw Failure.audioLimit }
+            // After ordinary speech, use the ordinary quiet threshold so room hum can still end the turn.
+            if level > Self.normalQuiet {
+                heardNormal = true
+                normalQuietSamples = 0
+                return
+            }
+            normalQuietSamples += count
+            guard !heardNormal else { return }
+
+            // For soft-only turns, require sustained activity and a subsequent drop in level.
+            // A short weak blip is insufficient evidence to request an early commit.
+            if level > max(Self.softFloor, softPeak * 0.65) {
+                softRun += count
+                softPeak = max(level, softPeak)
+                softQuietSamples = 0
+                if softRun >= 2 * sampleRate / 5 { heardSoft = true }
+            } else {
+                softQuietSamples += count
+                softRun = 0
+                if !heardSoft { softPeak = 0 }
+            }
         }
 
-        var canCommit: Bool {
-            quietSamples >= 3 * sampleRate / 4 && (heardSound || samples >= 20 * sampleRate)
+        func canCommit(recentWords: Bool) -> Bool {
+            if heardNormal { return normalQuietSamples >= Self.quietDuration }
+            if heardSoft, softQuietSamples >= Self.quietDuration { return true }
+            return samples >= 20 * sampleRate && normalQuietSamples >= Self.quietDuration && !recentWords
         }
     }
 
-    private final class CommitReceipt: @unchecked Sendable {
+    private final class Progress: @unchecked Sendable {
         private let lock = NSLock()
-        private var pending: ContinuousClock.Instant?
+        private let timeout: Duration
+        private let captureTimeout: Duration
+        private var lastFrame = ContinuousClock.now
+        private var lastWords: ContinuousClock.Instant?
+        private var writing: ContinuousClock.Instant?
+        private var committing: ContinuousClock.Instant?
+        private var audibleCommit = false
+        private var activeSamples = 0
+        private var quietSamples = 0
+        private var reported = false
 
-        var outstanding: Bool { lock.withLock { pending != nil } }
+        init(timeout: Duration, captureTimeout: Duration) {
+            self.timeout = timeout
+            self.captureTimeout = captureTimeout
+        }
 
-        func reserve() -> Bool {
+        var commitOutstanding: Bool { lock.withLock { committing != nil } }
+        var hasRecentWords: Bool {
+            lock.withLock { lastWords.map { $0.duration(to: .now) < .milliseconds(750) } == true }
+        }
+
+        func receivedFrame() { lock.withLock { lastFrame = .now } }
+        func beginWrite() { lock.withLock { writing = .now } }
+        func finishWrite() { lock.withLock { writing = nil } }
+
+        func reserveCommit(audible: Bool) -> Bool {
             lock.withLock {
-                guard pending == nil else { return false }
-                pending = .now
+                guard committing == nil else { return false }
+                committing = .now
+                audibleCommit = audible
                 return true
             }
         }
 
-        func checkDeadline() throws {
-            try lock.withLock {
-                if let pending, pending.duration(to: .now) >= .seconds(8) { throw Failure.providerError }
+        var failure: Failure? {
+            lock.withLock {
+                let now = ContinuousClock.now
+                if let writing, writing.duration(to: now) >= timeout { return .audioSendStalled }
+                if let committing, committing.duration(to: now) >= timeout { return .commitStalled }
+                if writing == nil, lastFrame.duration(to: now) >= captureTimeout { return .captureStalled }
+                return nil
             }
         }
 
-        func finish() { lock.withLock { pending = nil } }
+        func finishCommit(hasWords: Bool) -> Bool {
+            lock.withLock {
+                committing = nil
+                guard audibleCommit, !hasWords, !reported else { return false }
+                (reported, quietSamples) = (true, 0)
+                return true
+            }
+        }
+
+        func addAudio(samples: Int, active: Bool) -> ContinuousVoiceInput.Progress? {
+            lock.withLock {
+                if active {
+                    quietSamples = 0
+                    guard !reported else { return nil }
+                    activeSamples += samples
+                    guard activeSamples >= 2 * sampleRate else { return nil }
+                    reported = true
+                    return .audioWithoutWords
+                } else {
+                    quietSamples += samples
+                    guard quietSamples >= 2 * sampleRate else { return nil }
+                    let wasReported = reported
+                    (activeSamples, quietSamples, reported) = (0, 0, false)
+                    return wasReported ? .audioQuiet : nil
+                }
+            }
+        }
+
+        func heardWords() {
+            lock.withLock {
+                lastWords = .now
+                (activeSamples, quietSamples, reported) = (0, 0, false)
+            }
+        }
     }
 
     private static let deltaType = TranscriptionProtocol.eventPrefix + "delta"
@@ -182,23 +303,30 @@ struct MinimalDelayTranscription: Sendable {
         return event
     }
 
-    private func read(commit: CommitReceipt,
+    private func read(progress: Progress,
                       receive: @escaping @Sendable (LiveHandsFreeInput.Observation) async -> Void) async throws {
         var receipts = Receipts()
         var sequence = 0
         while !Task.isCancelled {
             let raw = try await socket.receive()
             try Task.checkCancellation()
+            if let failure = progress.failure { throw failure }
             let event = try Self.decode(raw)
             if event.type == "session.updated" { try Self.validateSettings(raw) }
-            for emission in try receipts.read(event, commit: commit) {
+            for emission in try receipts.read(event, progress: progress) {
                 try Task.checkCancellation()
                 switch emission {
                 case .delta(let delta):
+                    if VoiceTranscript.hasWords(delta) { progress.heardWords() }
                     sequence += 1
                     await receive(.transcript(sequence: sequence, delta: delta, at: .now))
                 case .itemEnded:
+                    await receive(.progress(.itemReconciled))
                     await receive(.transcriptItemEnded)
+                case .commitAcknowledged:
+                    await receive(.progress(.commitAcknowledged))
+                case .emptyAudibleItem:
+                    await receive(.progress(.audioWithoutWords))
                 }
             }
         }
@@ -218,7 +346,7 @@ struct MinimalDelayTranscription: Sendable {
     }
 
     private enum Emission {
-        case delta(String), itemEnded
+        case delta(String), itemEnded, commitAcknowledged, emptyAudibleItem
     }
 
     private struct Receipts {
@@ -230,7 +358,7 @@ struct MinimalDelayTranscription: Sendable {
         private var lastEmitted: String?
         private var endsInSpace = false
 
-        mutating func read(_ event: Event, commit: CommitReceipt) throws -> [Emission] {
+        mutating func read(_ event: Event, progress: Progress) throws -> [Emission] {
             switch event.type {
             case "error": throw Failure.providerError
             case "input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped":
@@ -261,13 +389,13 @@ struct MinimalDelayTranscription: Sendable {
                 return closing == nil ? emit(delta, item: id) : []
             case "input_audio_buffer.committed":
                 if closing?.id == id { return [] }
-                guard commit.outstanding, closing == nil, current == nil || current?.id == id,
+                guard progress.commitOutstanding, closing == nil, current == nil || current?.id == id,
                       event.previous_item_id == nil || event.previous_item_id == lastCommitted
                 else { throw Failure.invalidTranscript }
                 closing = current ?? Item(id: id)
                 current = nil
                 lastCommitted = id
-                return []
+                return [.commitAcknowledged]
             default:
                 guard let closing, closing.id == id, let transcript = event.transcript,
                       closing.text.trimmingCharacters(in: .whitespacesAndNewlines).utf8.elementsEqual(
@@ -275,10 +403,11 @@ struct MinimalDelayTranscription: Sendable {
                 else { throw Failure.invalidTranscript }
                 retired.insert(id)
                 self.closing = nil
-                commit.finish()
-                guard let successor = current else { return [.itemEnded] }
+                var emitted: [Emission] = [.itemEnded]
+                if progress.finishCommit(hasWords: VoiceTranscript.hasWords(transcript)) { emitted.append(.emptyAudibleItem) }
+                guard let successor = current else { return emitted }
                 current?.withheld.removeAll()
-                return [.itemEnded] + successor.withheld.flatMap { emit($0, item: successor.id) }
+                return emitted + successor.withheld.flatMap { emit($0, item: successor.id) }
             }
         }
 

@@ -36,6 +36,24 @@ import SkySteerCore
 
     // MARK: Written by the brain
 
+    func testContinuousVoiceTraceKeepsOnlyStageTimeAndFixedFailure() throws {
+        let log = try LiveRunLog(folder: folder)
+        let scoped = log.scoped(["task": 42, "request": 5, "offset": 18, "sequence": 50,
+                                 "transcript": "Fixture private words", "payload": "Fixture data"])
+        scoped.write("continuous_voice", ["stage": "commitAcknowledged", "failure": "commitStalled"])
+        scoped.write("continuous_voice", ["stage": "ended", "failure": "commitStalled"])
+        scoped.write("continuous_voice", ["stage": "ended", "failure": "Fixture private error"])
+        let lines = try String(contentsOfFile: log.path, encoding: .utf8).split(separator: "\n")
+        let rows = try lines.map { try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]) }
+        XCTAssertEqual(rows.compactMap { $0["stage"] as? String }, ["commitAcknowledged", "ended", "ended"])
+        XCTAssertEqual(rows.compactMap { $0["failure"] as? String }, ["commitStalled", "other"])
+        XCTAssertEqual(rows.map { Set($0.keys) }, [
+            ["event", "brain", "t_ms", "stage"],
+            ["event", "brain", "t_ms", "stage", "failure"],
+            ["event", "brain", "t_ms", "stage", "failure"],
+        ])
+    }
+
     func testPreparationTraceAcceptsOnlyFixedReuseAndMissFields() throws {
         let log = try LiveRunLog(folder: folder)
         let scoped = log.scoped(["task": 42, "request": 5, "offset": 18, "frame_ms": 341, "text_length": 30,

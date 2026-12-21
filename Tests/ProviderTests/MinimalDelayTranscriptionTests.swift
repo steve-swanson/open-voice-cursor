@@ -5,6 +5,144 @@ import XCTest
 final class MinimalDelayTranscriptionTests: XCTestCase {
     private let updated = #"{"type":"session.updated","session":{"type":"transcription","audio":{"input":{"format":{"type":"audio/pcm","rate":24000},"transcription":{"model":"gpt-live-transcribe","delay":"minimal"},"turn_detection":null}}}}"#
 
+    func testSoftAudioCanCommitAfterAQuietBreakBeforeTheSilenceFlush() async throws {
+        let trial = Trial()
+        defer { trial.stop() }
+        trial.socket.push(updated)
+        await waitUntil { trial.audio.starts == 1 }
+        let soft = [Int16](repeating: 200, count: 24_000)
+        trial.audio.feed(soft.withUnsafeBufferPointer { Data(buffer: $0) })
+        await waitUntil { trial.socket.sentTypes.count == 2 }
+        XCTAssertFalse(trial.socket.sentTypes.contains("input_audio_buffer.commit"))
+        trial.audio.feed(pcm(loud: false, seconds: 0.8))
+        await waitUntil { trial.socket.sentTypes.last == "input_audio_buffer.commit" }
+    }
+
+    func testRoomFloorAfterNormalSpeechAllowsCommitAndShortSoftBlipDoesNot() async throws {
+        let trial = Trial()
+        defer { trial.stop() }
+        trial.socket.push(updated)
+        await waitUntil { trial.audio.starts == 1 }
+        let faint = [Int16](repeating: 170, count: 6_000)
+        trial.audio.feed(faint.withUnsafeBufferPointer { Data(buffer: $0) })
+        trial.audio.feed(pcm(loud: false, seconds: 0.8))
+        await waitUntil { trial.socket.sentTypes.count == 3 }
+        XCTAssertFalse(trial.socket.sentTypes.contains("input_audio_buffer.commit"))
+
+        trial.audio.feed(pcm(loud: true, seconds: 0.8))
+        await waitUntil { trial.socket.sentTypes.count == 4 }
+        XCTAssertFalse(trial.socket.sentTypes.contains("input_audio_buffer.commit"))
+        let hum = [Int16](repeating: 200, count: 19_200)
+        trial.audio.feed(hum.withUnsafeBufferPointer { Data(buffer: $0) })
+        await waitUntil { trial.socket.sentTypes.last == "input_audio_buffer.commit" }
+    }
+
+    func testEmptyAudibleTurnReportsNoWordsAndQuietClearsIt() async throws {
+        let trial = Trial()
+        defer { trial.stop() }
+        trial.socket.push(updated)
+        await waitUntil { trial.audio.starts == 1 }
+        trial.audio.feed(pcm(loud: true, seconds: 0.2))
+        trial.audio.feed(pcm(loud: false, seconds: 0.8))
+        await waitUntil { trial.socket.sentTypes.last == "input_audio_buffer.commit" }
+        trial.socket.push(committed("first"))
+        trial.socket.push(final("first", text: ""))
+        await waitUntil { trial.stages.contains(.audioWithoutWords) }
+        trial.audio.feed(pcm(loud: false, seconds: 1))
+        trial.audio.feed(pcm(loud: false, seconds: 1))
+        await waitUntil { trial.stages.contains(.audioQuiet) }
+        XCTAssertTrue(trial.text.isEmpty)
+        XCTAssertFalse(trial.socket.closed)
+    }
+
+    func testSoftRoomFloorNeedsAnAudibleBreakBeforeReportingMissingWords() async throws {
+        let trial = Trial()
+        defer { trial.stop() }
+        trial.socket.push(updated)
+        await waitUntil { trial.audio.starts == 1 }
+        let samples = [Int16](repeating: 200, count: 24_000)
+        let soft = samples.withUnsafeBufferPointer { Data(buffer: $0) }
+        for _ in 0..<20 { trial.audio.feed(soft) }
+        await waitUntil { trial.socket.sentTypes.last == "input_audio_buffer.commit" }
+        trial.socket.push(committed("room"))
+        trial.socket.push(final("room", text: ""))
+        await waitUntil { trial.socket.awaitingMessage }
+        XCTAssertFalse(trial.stages.contains(.audioWithoutWords))
+
+        trial.audio.feed(soft)
+        trial.audio.feed(pcm(loud: false, seconds: 0.8))
+        await waitUntil { trial.socket.sentTypes.filter { $0 == "input_audio_buffer.commit" }.count == 2 }
+        trial.socket.push(committed("soft"))
+        trial.socket.push(final("soft", text: ""))
+        await waitUntil { trial.stages.contains(.audioWithoutWords) }
+        XCTAssertTrue(trial.text.isEmpty)
+    }
+
+    func testMissingFramesAtStartupAndAfterQuietAreCaptureFailures() async throws {
+        for feedSilence in [false, true] {
+            let trial = Trial(captureTimeout: .milliseconds(250))
+            defer { trial.stop() }
+            trial.socket.push(updated)
+            await waitUntil { trial.audio.starts == 1 }
+            if feedSilence {
+                for _ in 0..<6 {
+                    trial.audio.feed(pcm(loud: false, seconds: 0.1))
+                    try await Task.sleep(for: .milliseconds(75))
+                    XCTAssertFalse(trial.socket.closed)
+                }
+            }
+            await waitUntil { trial.socket.closed }
+            do {
+                try await trial.task.value
+                XCTFail("Expected capture loss to end listening")
+            } catch {
+                XCTAssertEqual(error as? ContinuousVoiceInput.Failure, .captureStalled)
+                XCTAssertEqual(trial.audio.stops, 1)
+            }
+        }
+    }
+
+    func testBlockedAudioWriteStopsWithoutNeedingAnotherFrame() async throws {
+        let trial = Trial(progressTimeout: .milliseconds(250))
+        defer { trial.stop() }
+        trial.socket.blockAudioSends()
+        trial.socket.push(updated)
+        await waitUntil { trial.audio.starts == 1 }
+        trial.audio.feed(pcm(loud: true, seconds: 0.1))
+        await waitUntil { trial.socket.awaitingAudioSend }
+        await waitUntil { trial.socket.closed }
+        trial.stop()
+        do {
+            try await trial.task.value
+            XCTFail("Expected the blocked write to end capture")
+        } catch {
+            XCTAssertEqual(error as? ContinuousVoiceInput.Failure, .audioSendStalled)
+            XCTAssertTrue(trial.text.isEmpty)
+            XCTAssertEqual(trial.audio.stops, 1)
+        }
+    }
+
+    func testAcknowledgmentWithoutFinalStopsAndDropsWithheldWords() async throws {
+        let trial = Trial(progressTimeout: .milliseconds(250))
+        defer { trial.stop() }
+        trial.socket.push(updated)
+        await waitUntil { trial.audio.starts == 1 }
+        trial.audio.feed(pcm(loud: true, seconds: 0.1))
+        trial.audio.feed(pcm(loud: false, seconds: 0.8))
+        await waitUntil { trial.socket.sentTypes.last == "input_audio_buffer.commit" }
+        trial.socket.push(committed("first"))
+        trial.socket.push(delta(1, item: "second", text: "Withheld fixture"))
+        await waitUntil { trial.socket.closed }
+        trial.stop()
+        do {
+            try await trial.task.value
+            XCTFail("Expected the missing final receipt to end capture")
+        } catch {
+            XCTAssertEqual(error as? ContinuousVoiceInput.Failure, .commitStalled)
+            XCTAssertTrue(trial.text.isEmpty)
+        }
+    }
+
     func testWaitsForSettingsAndPreservesDeltaOrderAcrossManualCommit() async throws {
         let trial = Trial()
         defer { trial.stop() }
@@ -136,15 +274,20 @@ private final class Trial {
     private let stopping = AsyncStream<Void>.makeStream()
     let task: Task<Void, Error>
 
-    init() {
+    init(progressTimeout: Duration = .seconds(8), captureTimeout: Duration = .seconds(8)) {
         task = Task { [socket, audio, stopping, events] in
             try await MinimalDelayTranscription(audio: audio, socket: socket).run(
-                stopping: stopping.stream, handshakeTimeout: .seconds(1), level: { _ in },
+                stopping: stopping.stream, handshakeTimeout: .seconds(1), progressTimeout: progressTimeout,
+                captureTimeout: captureTimeout, level: { _ in },
                 receive: { events.add($0) })
         }
     }
 
     func stop() { stopping.continuation.finish() }
+
+    var stages: [ContinuousVoiceInput.Progress] {
+        events.all.compactMap { if case .progress(let stage) = $0 { return stage }; return nil }
+    }
 
     var text: [String] {
         events.all.compactMap { if case .transcript(_, let text, _) = $0 { return text }; return nil }
